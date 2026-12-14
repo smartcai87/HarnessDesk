@@ -3,6 +3,40 @@ import SQLite3
 @testable import HarnessCore
 
 final class IntegrationTests: XCTestCase {
+    func testForegroundResultsStayReadAndBackgroundResultsStillNotify() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let dir = home.appendingPathComponent("Library/Application Support/Claude/claude-code-sessions/test/client")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let start = Date(timeIntervalSince1970: 1_780_000_000)
+        let monitor = Monitor(home: home, start: start)
+        func finish(_ turn: Int, at seconds: Double) throws {
+            let object: [String: Any] = [
+                "completedTurns": turn, "lastAssistantUuid": "reply",
+                "lastTurnEdgeAt": start.addingTimeInterval(seconds).timeIntervalSince1970 * 1000
+            ]
+            let file = dir.appendingPathComponent("local_\(turn).json")
+            try JSONSerialization.data(withJSONObject: object).write(to: file, options: .atomic)
+        }
+        XCTAssertTrue(monitor.poll(.claude).available)
+        try finish(1, at: 1)
+        XCTAssertEqual(monitor.poll(.claude).count, 1)
+        monitor.setFocus(.claude, at: start.addingTimeInterval(2))
+        try finish(2, at: 3)
+        let muted = monitor.poll(.claude)
+        XCTAssertNil(muted.activity)
+        XCTAssertEqual(muted.sessions, 2)
+        try finish(3, at: 4)
+        monitor.setFocus(.codex, at: start.addingTimeInterval(5))
+        XCTAssertNil(monitor.poll(.claude).activity)
+        try finish(4, at: 6)
+        XCTAssertEqual(monitor.poll(.claude).count, 1)
+        monitor.setFocus(.claude, at: start.addingTimeInterval(7))
+        monitor.setFocus(nil, at: start.addingTimeInterval(8))
+        XCTAssertNil(monitor.poll(.claude).activity)
+    }
+
     func testCodexReadOnlyDatabaseToBadge() throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -42,6 +76,55 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(monitor.poll(.codex).count,0)
         try write(event,"task_complete","new")
         XCTAssertEqual(monitor.poll(.codex).count,1)
+    }
+
+    func testCodexPermissionRequiresDesktopSessionAndSurvivesRead() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dbRoot = home.appendingPathComponent(".codex")
+        let log = dbRoot.appendingPathComponent("sessions/example.jsonl")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbRoot.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let start = Date().addingTimeInterval(-30)
+        let sql = """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER, source TEXT, originator TEXT, thread_source TEXT, updated_at INTEGER);
+        INSERT INTO threads VALUES ('desktop','\(log.path)',0,'vscode','Codex Desktop','user',\(Int(start.timeIntervalSince1970)));
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let monitor = Monitor(home: home, start: start)
+        func write(_ type: String, _ date: Date) throws {
+            let stamp = ISO8601DateFormatter().string(from: date)
+            let row = #"{"timestamp":"\#(stamp)","type":"event_msg","payload":{"type":"\#(type)","turn_id":"test"}}"#
+            try row.write(to: log, atomically: true, encoding: .utf8)
+        }
+        func record(_ session: String, _ name: String) throws {
+            let data = Data(#"{"session_id":"\#(session)","hook_event_name":"\#(name)","tool_name":"Bash"}"#.utf8)
+            monitor.record(try XCTUnwrap(HookEvent(source: .codex, input: data)))
+        }
+        try write("task_started", start.addingTimeInterval(2))
+        XCTAssertEqual(monitor.poll(.codex).activity, .processing)
+        try record("other", "PermissionRequest")
+        XCTAssertEqual(monitor.poll(.codex).activity, .processing)
+        try record("desktop", "PermissionRequest")
+        XCTAssertEqual(monitor.poll(.codex).activity, .approval)
+        monitor.setFocus(.codex)
+        XCTAssertNil(monitor.poll(.codex).activity)
+        monitor.setFocus(nil)
+        XCTAssertEqual(monitor.poll(.codex).activity, .approval)
+        monitor.clear(.codex)
+        XCTAssertEqual(monitor.poll(.codex).activity, .approval)
+        monitor.setFocus(.codex)
+        try record("desktop", "PostToolUse")
+        XCTAssertNil(monitor.poll(.codex).activity)
+        monitor.setFocus(.claude)
+        XCTAssertEqual(monitor.poll(.codex).activity, .processing)
+        try record("desktop", "Interrupt")
+        XCTAssertNil(monitor.poll(.codex).activity)
+        try write("turn_aborted", Date().addingTimeInterval(1))
+        XCTAssertNil(monitor.poll(.codex).activity)
     }
 
     func testReadOnlyAfterLastConnectionCloses() throws {

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import HarnessCore
 import UniformTypeIdentifiers
@@ -35,6 +36,7 @@ struct Client: Identifiable {
 final class Desk: ObservableObject {
     @Published var clients: [Client]
     @Published var selected: String?
+    @Published private(set) var focusedID: String?
     @Published var access = AXIsProcessTrusted()
     @Published var notice: String?
     @Published var opening = false
@@ -47,7 +49,8 @@ final class Desk: ObservableObject {
     @Published var drag: SidebarDrag?
     var trackingRow = false
     weak var host: NSWindow?
-    var onBadge: ((Int) -> Void)?
+    var onBadge: ((Report) -> Void)?
+    private var hookBridge: HookBridge?
     private var version = 0
     private let manager = WindowManager()
     private let accessGuide = AccessibilityGuide()
@@ -56,12 +59,14 @@ final class Desk: ObservableObject {
     private var token = 0
     private var polling = false
     private var timer: Timer?
+    private var focusChanges: AnyCancellable?
     private var deferredLayout: DispatchWorkItem?
     private let preferences: UserDefaults
     private static let storageKey = "managedApps"
     private var appIDs: Set<String> { Set(clients.map(\.id)) }
     var current: Client? { clients.first { $0.id == selected } }
-    var total: Int { clients.compactMap(\.source).reduce(0) { $0 + (reports[$1]?.count ?? 0) } }
+    var summary: Report { Report.combined(clients.compactMap { $0.source.flatMap { reports[$0] } }) }
+    var total: Int { summary.count }
     var stage: CGRect? {
         guard let host, let top = NSScreen.screens.first?.frame.maxY else { return nil }
         return Layout.stage(for:host.frame,primaryTop:top)
@@ -77,6 +82,20 @@ final class Desk: ObservableObject {
     }
 
     func start() {
+        focusChanges = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.syncFocus() else { return }
+                self.poll()
+            }
+        hookBridge = HookBridge { [weak self] event in
+            guard let self, self.clients.contains(where: { $0.source == event.source }) else { return }
+            let reader = self.worker
+            let received = Date()
+            reader.queue.async { reader.monitor.record(event, at: received) }
+            self.poll()
+        }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval:2.5,repeats:true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -88,7 +107,7 @@ final class Desk: ObservableObject {
         if granted != access {
             access = granted
             if granted { accessGuide.dismiss() }
-            if granted, let current, host?.isVisible == true, !opening { show(current, markRead:false) }
+            if granted, let current, host?.isVisible == true, !opening { show(current) }
         }
         let ids = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)).intersection(appIDs)
         if ids != running { running = ids }
@@ -105,19 +124,65 @@ final class Desk: ObservableObject {
         poll()
     }
 
+    func resetHooks(_ source: Source) {
+        let reader = worker
+        reader.queue.async { reader.monitor.resetLiveEvents(source) }
+        token += 1
+        poll()
+    }
+
+    // Sidebar selection survives Cmd-Tab. Only the actual foreground app is muted.
+    @discardableResult
+    private func syncFocus() -> Bool {
+        updateFocus(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+    }
+
+    func updateFocus(_ bundleID: String?, at date: Date = Date()) -> Bool {
+        let id = bundleID.flatMap { appIDs.contains($0) ? $0 : nil }
+        guard id != focusedID else { return false }
+        focusedID = id
+        let source = id.flatMap(Source.init(rawValue:))
+        token += 1
+        if let source { reports[source] = nil }
+        onBadge?(summary)
+        let reader = worker
+        reader.queue.async { reader.monitor.setFocus(source, at: date) }
+        return true
+    }
+
     func poll() {
+        syncFocus()
         guard !polling else { return }
         polling = true
         let snapshotToken = token
+        let foreground = focusedID
         let sources = clients.compactMap(\.source)
+        let processes = Dictionary(uniqueKeysWithValues: clients.compactMap { client -> (Source, pid_t)? in
+            guard let source = client.source, let app = client.running else { return nil }
+            return (source, app.processIdentifier)
+        })
+        let inspect = access
         let reader = worker
         reader.queue.async { [weak self] in
-            let result = Dictionary(uniqueKeysWithValues:sources.map { ($0, reader.monitor.poll($0)) })
+            let result = Dictionary(uniqueKeysWithValues: sources.map { source -> (Source, Report) in
+                var report = reader.monitor.poll(source)
+                if let pid = processes[source] {
+                    if inspect && source.rawValue != foreground {
+                        report.observeControls(ControlProbe.activity(pid: pid))
+                    }
+                } else {
+                    report.hideLiveActivity()
+                    reader.monitor.resetLiveEvents(source)
+                }
+                return (source, report)
+            })
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.polling = false
+                // Focus can change while local files and accessibility controls are being read.
+                self.syncFocus()
                 guard snapshotToken == self.token else { self.poll(); return }
-                if self.reports != result { self.reports = result; self.onBadge?(self.total) }
+                if self.reports != result { self.reports = result; self.onBadge?(self.summary) }
             }
         }
     }
@@ -126,12 +191,12 @@ final class Desk: ObservableObject {
         let sources = (client.map { [$0] } ?? clients).compactMap(\.source)
         token += 1
         for source in sources { reports[source]?.count = 0 }
-        onBadge?(total)
+        onBadge?(summary)
         let reader = worker
         reader.queue.async { sources.forEach { reader.monitor.clear($0) } }
     }
 
-    func show(_ client: Client, window: TargetWindow? = nil, markRead: Bool = true) {
+    func show(_ client: Client, window: TargetWindow? = nil) {
         guard host != nil, appIDs.contains(client.id) else { return }
         version += 1
         let ticket = version
@@ -149,7 +214,7 @@ final class Desk: ObservableObject {
         let activate: (NSRunningApplication) -> Void = { [weak self] app in
             guard let self, self.version == ticket else { return }
             self.manager.reveal(app)
-            self.arrange(app,client:client,preferred:window,ticket:ticket,attempt:0,markRead:markRead)
+            self.arrange(app,client:client,preferred:window,ticket:ticket,attempt:0)
         }
         if let app = client.running, !access || !TargetWindow.list(in: app).isEmpty {
             activate(app)
@@ -169,7 +234,7 @@ final class Desk: ObservableObject {
     }
 
     private func arrange(_ app: NSRunningApplication, client: Client, preferred: TargetWindow?,
-                         ticket: Int, attempt: Int, markRead: Bool) {
+                         ticket: Int, attempt: Int) {
         guard version == ticket, !app.isTerminated, let stage else {
             if version == ticket { release() }
             return
@@ -178,7 +243,7 @@ final class Desk: ObservableObject {
         let target = manager.choose(app,windows:windows,preferred:preferred)
         if access && target == nil && attempt < 24 {
             DispatchQueue.main.asyncAfter(deadline:.now() + 0.25) { [weak self] in
-                self?.arrange(app,client:client,preferred:preferred,ticket:ticket,attempt:attempt+1,markRead:markRead)
+                self?.arrange(app,client:client,preferred:preferred,ticket:ticket,attempt:attempt+1)
             }
             return
         }
@@ -198,12 +263,9 @@ final class Desk: ObservableObject {
         } else {
             notice = "当前仅能切换 App，授权后可自动排列。"
         }
-        let shouldReadLater = markRead && !app.isActive
-        if markRead && app.isActive { read(client) }
         // A newly launched app may restore its saved size just after it first becomes visible.
         DispatchQueue.main.asyncAfter(deadline:.now()+0.78) { [weak self] in
             guard let self, self.version == ticket else { return }
-            if shouldReadLater && app.isActive { self.read(client) }
             if app.isActive || NSApp.isActive { self.align(raise:true) }
         }
     }
@@ -244,7 +306,7 @@ final class Desk: ObservableObject {
     }
 
     func resume() {
-        if let current { show(current,window:windowChoices.first(where: { $0.id == selectedWindow }),markRead:false) }
+        if let current { show(current,window:windowChoices.first(where: { $0.id == selectedWindow })) }
     }
 
     func release() {
@@ -279,6 +341,7 @@ final class Desk: ObservableObject {
         if selected != nil { release() }
         read(client)
         clients.removeAll { $0.id == client.id }
+        if let source = client.source { resetHooks(source) }
         persist()
     }
     func finishDrag(id: String, commit: Bool) {
@@ -297,7 +360,7 @@ final class Desk: ObservableObject {
     private func persist() {
         saveOrder()
         token += 1
-        onBadge?(total)
+        onBadge?(summary)
         refresh()
     }
 

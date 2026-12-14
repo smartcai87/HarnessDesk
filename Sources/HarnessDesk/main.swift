@@ -12,6 +12,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var window: NSWindow!
     private var status: NSStatusItem!
     private var dot: NSView!
+    private var previousActivity: Activity?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -37,6 +38,10 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { await guide.renderCheck() }
             return
         }
+        if CommandLine.arguments.contains("--status-smoke") {
+            Task { await runStatusSmoke(window) }
+            return
+        }
         if CommandLine.arguments.contains("--sort-smoke") {
             bringForward()
             Task { await runSortSmoke(window) }
@@ -44,7 +49,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         #endif
         desk.host = window
-        desk.onBadge = { [weak self] count in self?.updateBadge(count) }
+        desk.onBadge = { [weak self] summary in self?.updateBadge(summary) }
         desk.start()
         bringForward()
         #if DEBUG
@@ -103,17 +108,33 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         dot.autoresizingMask = [.minXMargin,.minYMargin]
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = NSColor.systemRed.cgColor
         dot.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
         dot.layer?.borderWidth = 1
         button.addSubview(dot)
-        updateBadge(0)
+        updateBadge(Report())
     }
 
-    private func updateBadge(_ n: Int) {
-        NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil
-        dot?.isHidden = n == 0
-        status.button?.toolTip = n > 0 ? "Harness Desk · \(n) 个会话待查看" : "Harness Desk · 右键打开菜单"
+    func resetHooks(_ source: Source) { desk.resetHooks(source) }
+
+    private func updateBadge(_ report: Report) {
+        NSApp.dockTile.badgeLabel = report.count > 0 ? String(report.count) : nil
+        dot?.isHidden = report.activity == nil
+        status.button?.toolTip = report.activity == nil ? "Harness Desk · 右键打开菜单" : "Harness Desk · " + report.details
+        let kind = report.activity
+        guard previousActivity != kind else { return }
+        previousActivity = kind
+        dot.layer?.removeAnimation(forKey: "attention")
+        guard let kind else { return }
+        dot.layer?.backgroundColor = kind.badgeColor.cgColor
+        guard kind == .approval || kind == .processing,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let pulse = CABasicAnimation(keyPath: "opacity")
+        pulse.fromValue = 1
+        pulse.toValue = kind == .approval ? 0.38 : 0.58
+        pulse.duration = kind == .approval ? 0.85 : 1.25
+        pulse.autoreverses = true
+        pulse.repeatCount = .infinity
+        dot.layer?.add(pulse, forKey: "attention")
     }
     @objc private func statusClick() {
         guard NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control) == true else {
@@ -125,15 +146,30 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let item = menu.addItem(withTitle:title,action:action,keyEquivalent:"")
             item.target = self
         }
+        for client in desk.clients {
+            guard let source = client.source, let report = desk.reports[source], report.activity != nil else { continue }
+            let item = NSMenuItem(title: "\(client.name) · \(report.details)", action: #selector(showClient(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = client.id
+            menu.addItem(item)
+        }
+        if menu.numberOfItems > 0 { menu.addItem(.separator()) }
         add("显示工作台",#selector(bringForward))
         if desk.total > 0 { add("全部已读",#selector(clear)) }
         if desk.current != nil { add("还原窗口",#selector(restore)) }
         menu.addItem(.separator())
+        add("Codex 增强提醒…", #selector(configureCodex))
+        add("Claude Code 增强提醒…", #selector(configureClaude))
         add("辅助功能设置…",#selector(settings))
         add("退出 Harness Desk",#selector(quit))
         status.menu = menu
         status.button?.performClick(nil)
         status.menu = nil
+    }
+    @objc private func showClient(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let client = desk.clients.first(where: { $0.id == id }) else { return }
+        bringForward()
+        desk.show(client)
     }
     @objc private func addApp() { bringForward(); desk.add() }
     @objc private func clear() { desk.read() }
@@ -162,6 +198,11 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidUnhide(_ notification:Notification) { if window.isVisible { desk.resume() } }
     func windowWillClose(_ notification:Notification) { desk.release() }
     func applicationWillTerminate(_ notification:Notification) { desk.release() }
+}
+
+if CommandLine.arguments.dropFirst().first == "--harness-desk-event" {
+    if CommandLine.arguments.count == 3 { HookBridge.send(CommandLine.arguments[2]) }
+    exit(0)
 }
 
 MainActor.assumeIsolated {

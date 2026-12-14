@@ -70,7 +70,9 @@ enum Parse {
         for line in data.split(separator: 10).reversed() {
             let prefix = line.prefix(256)
             guard prefix.range(of: Data("event_msg".utf8)) != nil,
-                  ["task_complete", "turn_aborted", "task_started"].contains(where: {
+                  ["task_complete", "turn_aborted", "task_started", "exec_approval_request",
+                   "apply_patch_approval_request", "request_permissions", "request_user_input",
+                   "exec_command_begin", "patch_apply_begin"].contains(where: {
                       prefix.range(of: Data($0.utf8)) != nil
                   }),
                   let event = try? decoder.decode(Event.self, from: line),
@@ -81,7 +83,9 @@ enum Parse {
             switch payload.type {
             case "task_complete": phase = .finished
             case "turn_aborted": phase = .stopped
-            case "task_started": phase = .active
+            case "task_started", "exec_command_begin", "patch_apply_begin": phase = .active
+            case "exec_approval_request", "apply_patch_approval_request", "request_permissions": phase = .approval
+            case "request_user_input": phase = .waiting
             default: continue
             }
             let formatter = ISO8601DateFormatter()
@@ -93,17 +97,22 @@ enum Parse {
         return nil
     }
 
-    static func claude(id: String, data: Data, start: Date) -> Snapshot? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? Object,
-              object["isArchived"] as? Bool != true,
-              let turns = object["completedTurns"] as? Int,
-              let edge = object["lastTurnEdgeAt"] as? Double else { return nil }
+    static func claude(id: String, object: Object, modified: Date, start: Date) -> Snapshot? {
+        guard object["isArchived"] as? Bool != true else { return nil }
+        let turns = object["completedTurns"] as? Int ?? 0
+        let interrupt = object["interruptedAwaitingPerson"]
+        if interrupt as? Bool == true || interrupt is Object {
+            let detail = interrupt as? Object
+            let isPermission = ["permission_request", "permission_prompt", "PermissionRequest"]
+                .contains(detail?["type"] as? String ?? "")
+            let question = detail?["toolName"] as? String == "AskUserQuestion"
+            return Snapshot(id, String(turns), isPermission && !question ? .approval : .waiting, modified)
+        }
+        guard let edge = (object["lastTurnEdgeAt"] as? NSNumber)?.doubleValue else { return nil }
         let date = Date(timeIntervalSince1970: edge / 1000)
-        let interrupted = object["interruptedAwaitingPerson"] as? Bool == true ||
-            object["interruptedAwaitingPerson"] is Object
         let replied = !(object["lastAssistantUuid"] as? String ?? "").isEmpty
-        let state: Snapshot.Phase = interrupted ? .waiting : (turns > 0 && replied ? .finished : .stopped)
-        return Snapshot(id, String(turns), state, date, new: date >= start)
+        let complete = turns > 0 && replied && object["lastTurnCutShort"] as? Bool != true
+        return Snapshot(id, String(turns), complete ? .finished : .stopped, date, new: date >= start)
     }
 
     static func deepSeek(id: String, data: Data, date: Date, start: Date) -> Snapshot? {
@@ -113,14 +122,18 @@ enum Parse {
         func value(_ key: String) -> Object? { (rows[key] as? Object)?["val"] as? Object }
         guard let boundary = value("turnBoundary"), let turn = boundary["lastTurn"] as? Int else { return nil }
         let isNew = (identity["createdAt"] as? Double ?? 0) / 1000 >= start.timeIntervalSince1970
-        let active = boundary["openTurnStartSeq"] is NSNumber || value("approvalState")?["turnOpen"] as? Bool == true
+        let approval = value("approvalState")
+        let active = boundary["openTurnStartSeq"] is NSNumber || approval?["turnOpen"] as? Bool == true
+        // turnOpen and policy describe a run, not a pending decision.
+        let requiresApproval = approval?["awaitingApproval"] as? Bool == true ||
+            (approval?["pendingApprovals"] as? [Any])?.isEmpty == false
         let questions = value("userQuestions")?["questions"] as? Object
         let waiting = (questions?["active"] as? [Any])?.isEmpty == false
         let ended = (boundary["lastStepBoundary"] as? Object)?["kind"] as? String == "end"
         let last = (value("turnOutline")?["turns"] as? [Object])?.last
         let replied = last?["turn"] as? Int == turn && !(last?["response"] as? String ?? "").isEmpty
         let phase: Snapshot.Phase
-        if active { phase = waiting ? .waiting : .active }
+        if active { phase = requiresApproval ? .approval : (waiting ? .waiting : .active) }
         else if turn > 0 && ended && replied { phase = .finished }
         else { phase = .stopped }
         return Snapshot(id, String(turn), phase, date, new: isNew)
@@ -138,14 +151,6 @@ enum Parse {
     }
 }
 
-public struct Report: Equatable, Sendable {
-    public var count = 0
-    public var waiting = 0
-    public var available = false
-    public var sessions = 0
-    public init() {}
-}
-
 /// Confined to the monitor's serial queue. Only counts leave this object.
 public final class Monitor {
     private struct Stamp: Equatable {
@@ -157,6 +162,10 @@ public final class Monitor {
     private var stamps = [URL: Stamp]()
     private var trackers = [Source: Tracker]()
     private var seen = [Source: Set<String>]()
+    private var sessionKeys = [Source: [String: Set<String>]]()
+    private var hooks = [Source: [String: LiveEvent]]()
+    private var focused: Source?
+
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, start: Date = Date()) {
         self.home = home
         self.start = start
@@ -164,8 +173,43 @@ public final class Monitor {
 
     public func clear(_ source: Source) { trackers[source]?.clear() }
 
+    public func setFocus(_ source: Source?, at date: Date = Date()) {
+        guard source != focused else { return }
+        if let previous = focused {
+            trackers[previous, default: Tracker(start: start)].clear(through: date)
+        }
+        focused = source
+        if let source { trackers[source]?.clear(through: date) }
+    }
+
+    public func record(_ event: HookEvent, at date: Date = Date()) {
+        guard event.session.utf8.count == 44, event.source == .codex || event.source == .claude else { return }
+        if let previous = hooks[event.source]?[event.session],
+           previous.date > date || !previous.accepts(event) { return }
+        hooks[event.source, default: [:]][event.session] = LiveEvent(event: event, date: date)
+    }
+
+    public func resetLiveEvents(_ source: Source) { hooks[source] = nil }
+
+    private func mappedEvents(_ source: Source, now: Date) -> [String: LiveEvent] {
+        guard var pending = hooks[source], !pending.isEmpty else { return [:] }
+        var result = [String: LiveEvent]()
+        var matched = Set<String>()
+        for (id, keys) in sessionKeys[source] ?? [:] {
+            for key in keys {
+                guard let event = pending[key], now.timeIntervalSince(event.date) < 12 * 3600 else { continue }
+                matched.insert(key)
+                if (result[id]?.date ?? .distantPast) < event.date { result[id] = event }
+            }
+        }
+        // Ignore CLI sessions. Allow time for the desktop index to catch up.
+        pending = pending.filter { matched.contains($0.key) || now.timeIntervalSince($0.value.date) < 30 }
+        hooks[source] = pending
+        return result
+    }
+
     public func poll(_ source: Source) -> Report {
-        var report = Report()
+        var available = false
         do {
             let observations: [Snapshot]
             switch source {
@@ -176,17 +220,23 @@ public final class Monitor {
             }
             seen[source, default: []].formUnion(observations.map(\.id))
             trackers[source, default: Tracker(start: start)].update(observations, completeList: source == .antigravity)
-            report.available = true
+            available = true
         } catch {
             // An atomic replacement or busy db must never generate a new event or clear unread items.
             #if DEBUG
             print("Read error", source.label, (error as NSError).code)
             #endif
-            report.available = false
         }
+        let now = Date()
+        let events = mappedEvents(source, now: now)
+        // Read sessions and hooks even while muted. On focus loss setFocus
+        // consumes the viewed results and leaves unresolved requests intact.
+        var report = Report()
+        if source != focused, let tracker = trackers[source] {
+            report = tracker.activity(events, now: now)
+        }
+        report.available = available
         report.sessions = seen[source]?.count ?? 0
-        report.count = trackers[source]?.count ?? 0
-        report.waiting = trackers[source]?.waiting ?? 0
         return report
     }
 
@@ -208,10 +258,16 @@ public final class Monitor {
             AND originator IN ('Codex Desktop', 'codex_work_desktop')
             AND thread_source = 'user' AND updated_at >= \(Int(start.timeIntervalSince1970) - 86400)
             """)
-        return rows.compactMap { row in
+        var current = Set<String>()
+        let changes: [Snapshot] = rows.compactMap { row in
             let url = URL(fileURLWithPath: row[1])
             guard url.pathExtension == "jsonl", url.resolvingSymlinksInPath().path.hasPrefix(root),
-                  let stamp = change(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+                  FileManager.default.fileExists(atPath: url.path) else { return nil }
+            current.insert(row[0])
+            if sessionKeys[.codex]?[row[0]] == nil {
+                sessionKeys[.codex, default: [:]][row[0]] = [HookEvent.fingerprint(row[0])]
+            }
+            guard let stamp = change(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
             defer { try? handle.close() }
             let offset = max(0, stamp.bytes - 512 * 1024)
             guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
@@ -219,6 +275,13 @@ public final class Monitor {
             stamps[url] = stamp
             return Parse.codex(id: row[0], data: data)
         }
+        retain(.codex, ids: current)
+        return changes
+    }
+
+    private func retain(_ source: Source, ids: Set<String>) {
+        trackers[source]?.retainSessions(ids)
+        sessionKeys[source] = sessionKeys[source]?.filter { ids.contains($0.key) }
     }
 
     private func jsonFiles(claude: Bool) throws -> [Snapshot] {
@@ -237,20 +300,35 @@ public final class Monitor {
                 }
             }
         }
-        return try folders.flatMap { directory -> [Snapshot] in
+        var current = Set<String>()
+        let changes = try folders.flatMap { directory -> [Snapshot] in
             let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
                                                    options: .skipsHiddenFiles)
             return files.compactMap { file in
-                guard file.pathExtension == "json", !claude || file.lastPathComponent.hasPrefix("local_"),
-                      let stamp = change(file, limit: 12 * 1024 * 1024),
-                      let data = try? Data(contentsOf: file) else { return nil }
+                guard file.pathExtension == "json", !claude || file.lastPathComponent.hasPrefix("local_") else { return nil }
                 let id = file.lastPathComponent
-                let item = claude ? Parse.claude(id: id, data: data, start: start)
-                                  : Parse.deepSeek(id: id, data: data, date: stamp.date, start: start)
+                current.insert(id)
+                guard let stamp = change(file, limit: 12 * 1024 * 1024),
+                      let data = try? Data(contentsOf: file) else { return nil }
+                if claude {
+                    guard let object = try? JSONSerialization.jsonObject(with: data) as? Object else { return nil }
+                    stamps[file] = stamp
+                    if object["isArchived"] as? Bool == true {
+                        sessionKeys[.claude]?[id] = nil
+                        return Snapshot(id, "", .stopped, stamp.date)
+                    }
+                    let keys = ["cliSessionId", "sessionId"].compactMap { object[$0] as? String }
+                    sessionKeys[.claude, default: [:]][id] = Set(keys.filter { !$0.isEmpty }.map(HookEvent.fingerprint))
+                    return Parse.claude(id: id, object: object, modified: stamp.date, start: start)
+                        ?? Snapshot(id, "", .stopped, .distantPast)
+                }
+                let item = Parse.deepSeek(id: id, data: data, date: stamp.date, start: start)
                 if item != nil || (try? JSONSerialization.jsonObject(with: data)) != nil { stamps[file] = stamp }
                 return item
             }
         }
+        retain(claude ? .claude : .deepSeek, ids: current)
+        return changes
     }
 
     private func antigravity() throws -> [Snapshot] {

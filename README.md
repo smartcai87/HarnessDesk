@@ -1,8 +1,12 @@
 # Harness Desk
 
-[简体中文](README.zh-CN.md) · [Privacy](PRIVACY.md) · [Release notes](docs/releases/v0.2.0.md)
+[简体中文](README.zh-CN.md) · [Privacy](PRIVACY.md) · [Release notes](docs/releases/v0.3.1.md)
 
-**One sidebar for your native AI apps on macOS.** Keep coding in one window while the others work in the background. A red dot tells you when a supported app has a new result to check.
+**One sidebar for your native AI apps on macOS.** See which background app needs permission, has a question, has finished a turn or is still working. The app you're using stays quiet.
+
+[Download v0.3.1 for Apple silicon](https://github.com/smartcai87/HarnessDesk/releases/download/v0.3.1/HarnessDesk-0.3.1.zip) · [SHA-256](https://github.com/smartcai87/HarnessDesk/releases/download/v0.3.1/HarnessDesk-0.3.1.zip.sha256) · macOS 14+
+
+Quit any running copy of Harness Desk, unzip the download and move **Harness Desk.app** to Applications. Open it from there.
 
 ![Harness Desk showing a Claude notification, switching apps and reordering the sidebar](docs/demo.gif)
 
@@ -31,9 +35,30 @@ This build uses ad hoc signing. It needs no developer account and has its own bu
 
 The windows still belong to their original apps and appear in the Dock and ⌘Tab. Other windows of the selected app may remain visible. Full screen, separate Spaces, minimum window sizes and floating panels can affect alignment. Move the windows to one Space and try **重新对齐**. A forced quit loses the saved layout.
 
-## What the red dot means
+## Activity indicators
 
-Harness Desk checks local activity about every 2.5 seconds. A dot marks a turn that appears to have ended. You still need to check the result. The first scan sets a baseline. Each session counts once until you open its app or mark it read. The Dock shows the total and the menu bar shows a dot. Unread counts reset on quit.
+| Priority | Indicator | Meaning |
+| --- | --- | --- |
+| 1 | 🟠 等待授权 | The client is requesting permission. |
+| 2 | 🟡 等待回答 | A question or request for input is pending. |
+| 3 | 🔴 有新结果 | A turn ended, or Antigravity returned to idle. |
+| 4 | 🔵 处理中 | A turn is running. |
+
+**Only background apps show alerts.** Focusing an app via the sidebar, ⌘Tab or Dock mutes its sidebar, menu bar and Dock indicators. Across all its sessions, existing results and results completed in the foreground count as read. When you switch away, unresolved requests and questions reappear. Other apps keep their alerts.
+
+The highest priority wins in each row and in the menu bar. Right-click the menu bar icon for a breakdown. Marking results read only clears red alerts. The Dock counts unread results. Respond to questions and approve or deny requests in the original client. Harness Desk never makes decisions for you.
+
+By default, the workspace uses local activity records and, with Accessibility permission, looks for specific button labels in the four supported clients. Hidden windows, localization and interface changes can limit detection.
+
+### Optional background events
+
+Keep the .app in a stable location. Right-click the menu bar icon and choose **Codex 增强提醒…** or **Claude Code 增强提醒…** to configure [Codex hooks](https://learn.chatgpt.com/docs/hooks) or [Claude Code hooks](https://code.claude.com/docs/en/hooks). The app asks before backing up and updating settings. Review and trust the commands in the client and reload the configuration as needed. Use **更新路径** after moving the app and **移除增强提醒** before uninstalling. The [privacy notes](PRIVACY.md) explain what runs and where settings are stored.
+
+The client must support these events. Only events matched to indexed desktop sessions are displayed. DeepSeek Harness and Antigravity rely on local records and accessible controls.
+
+### What triggers a red alert
+
+Harness Desk checks local activity about every 2.5 seconds. A red dot marks a turn that appears to have ended. You still need to check the result. The first scan sets a baseline. Each session counts once until you open its app or mark it read. Unread counts reset on quit.
 
 | App | What triggers an alert |
 | --- | --- |

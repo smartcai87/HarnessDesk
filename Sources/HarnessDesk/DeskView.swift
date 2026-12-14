@@ -18,19 +18,9 @@ private struct RowStyle: ButtonStyle {
     }
 }
 
-private struct UnreadBadge: View {
-    let count: Int
-    var body: some View {
-        HStack(spacing:4) {
-            if count > 1 { Text("\(count)").font(.system(size:11,weight:.semibold)).foregroundStyle(.red) }
-            Circle().fill(Color.red).frame(width:9,height:9)
-        }
-        .accessibilityLabel("\(count) 个会话有新结果")
-    }
-}
-
 private struct AppRow: View {
     @ObservedObject var desk: Desk
+    @Environment(\.colorScheme) private var scheme
     let client: Client
     let index: Int
     private var lifted: Bool { desk.drag?.source == index }
@@ -40,9 +30,11 @@ private struct AppRow: View {
 
     var report: Report? { client.source.flatMap { desk.reports[$0] } }
     var subtitle: String {
-        if (report?.count ?? 0) > 0 { return client.source == .antigravity ? "已回到空闲" : "有新结果" }
-        if report?.waiting ?? 0 > 0 { return "等待回答" }
-        if desk.selected == client.id { return desk.opening ? "正在打开…" : "当前应用" }
+        if desk.focusedID == client.id { return "当前应用" }
+        if let kind = report?.activity {
+            return kind == .result && client.source == .antigravity ? "已回到空闲" : kind.label
+        }
+        if desk.selected == client.id { return desk.opening ? "正在打开…" : "已选中" }
         if report?.available == false { return "状态暂不可用" }
         return desk.running.contains(client.id) ? "已打开" : "未打开"
     }
@@ -56,16 +48,18 @@ private struct AppRow: View {
                         Text(client.name).font(.system(size:13,weight:.medium)).lineLimit(1).minimumScaleFactor(0.85)
                         Text(desk.editing ? (client.source == nil ? "仅切换窗口" : "支持回合提醒") : subtitle)
                             .font(.system(size:11))
-                            .foregroundStyle(report?.count ?? 0 > 0 ? Color.red : (report?.waiting ?? 0 > 0 ? Color.orange : .secondary))
+                            .foregroundStyle(desk.editing ? Color.secondary : (report?.activity?.foreground(scheme) ?? .secondary))
                     }
                     Spacer(minLength:0)
-                    if !desk.editing, let report, report.count > 0 { UnreadBadge(count:report.count) }
+                    if !desk.editing, let report, let kind = report.activity {
+                        ActivityIndicator(kind: kind, count: report.number(kind))
+                    }
                 }
                 .padding(.horizontal,9).frame(height: SidebarDrag.height)
             }
             .buttonStyle(RowStyle(selected:desk.selected == client.id))
             .overlay { RowPress(desk: desk, id: client.id, click: activate) }
-            .help("长按拖动排序 · " + hint)
+            .help([report?.details, "长按拖动排序", hint].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
             .contextMenu {
                 Button("切换到此应用") { desk.show(client) }
                 if report?.count ?? 0 > 0 { Button("标为已读") { desk.read(client) } }
@@ -171,13 +165,18 @@ struct DeskView: View {
             }
             Spacer(minLength:8)
             VStack(spacing:14) {
-                if desk.total > 0 {
-                    HStack {
-                        UnreadBadge(count:desk.total)
-                        Text("待查看").font(.system(size:12))
-                        Spacer()
-                        Button("全部已读") { desk.read() }.buttonStyle(.link).font(.system(size:12))
-                    }
+                let summary = desk.summary
+                if let kind = summary.activity {
+                    HStack(spacing: 6) {
+                        ActivityIndicator(kind: kind, count: summary.number(kind))
+                        Text(kind == .result ? "待查看" : kind.label).font(.system(size:12))
+                        Spacer(minLength: 2)
+                        if summary.count > 0 {
+                            Button(kind == .result ? "全部已读" : "清除 \(summary.count) 条未读") { desk.read() }
+                                .buttonStyle(.link).font(.system(size:12))
+                                .help("只清除已结束的回合，不处理授权和问题")
+                        }
+                    }.help(summary.details)
                 }
                 Divider()
                 Button { desk.settings() } label: {
@@ -220,7 +219,7 @@ struct DeskView: View {
             }
             if let current = desk.current {
                 if desk.access {
-                    Button { desk.show(current,markRead:false) } label: {
+                    Button { desk.show(current) } label: {
                         Label("重新对齐",systemImage:"rectangle.inset.filled")
                     }.disabled(desk.opening)
                 }
@@ -263,11 +262,16 @@ struct DeskView: View {
                 Button("打开 \(first.name)") { desk.show(first) }.buttonStyle(.borderedProminent)
                     .controlSize(.large).padding(.top,25)
             } else { Button("添加应用") { desk.add() }.padding(.top,25) }
-            HStack(spacing:8) {
-                Circle().fill(.red).frame(width:8,height:8)
-                Text("新结果会点亮红点。点应用查看并清除该应用的提醒。")
-                    .font(.system(size:12)).foregroundStyle(.secondary)
-            }.padding(.top,44)
+            HStack(spacing: 16) {
+                ForEach(Activity.allCases.reversed(), id: \.self) { kind in
+                    HStack(spacing: 5) {
+                        Circle().fill(Color(nsColor: kind.badgeColor)).frame(width: 8, height: 8)
+                        Text(kind.label)
+                    }
+                }
+            }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 38)
+            Text("只提醒后台应用。右键菜单栏图标可设置增强提醒。")
+                .font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 10)
         }.padding(24)
     }
 }

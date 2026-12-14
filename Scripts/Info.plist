@@ -7,11 +7,11 @@
 <key>CFBundleIdentifier</key><string>dev.smart.HarnessDesk</string>
 <key>CFBundleIconFile</key><string>HarnessDesk.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSMultipleInstancesProhibited</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
-<key>NSAccessibilityUsageDescription</key><string>将所选应用的窗口排列在工作台右侧，并在退出时还原位置。</string>
+<key>NSAccessibilityUsageDescription</key><string>排列和还原受管窗口，并通过按钮标签识别待授权、待回答和运行状态。</string>
 </dict></plist>
