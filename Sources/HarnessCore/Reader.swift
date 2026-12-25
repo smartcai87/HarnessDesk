@@ -5,6 +5,21 @@ typealias Object = [String: Any]
 
 enum ReadError: Error { case sqlite(Int32) }
 
+extension ReadOnlyQuery {
+    /// Runs `sql(true)`, which also asks for what names a session, and falls
+    /// back to `sql(false)` for good when the index turns out to have no such
+    /// columns. An older or newer client must not lose its status over a name.
+    static func rows(_ file: URL, named: Bool, scan: inout Scan, _ sql: (Bool) -> String) throws -> [[String]] {
+        guard named, !scan.nameless else { return try rows(file, sql(false)) }
+        do {
+            return try rows(file, sql(true))
+        } catch ReadError.sqlite(SQLITE_ERROR) {
+            scan.nameless = true
+            return try rows(file, sql(false))
+        }
+    }
+}
+
 /// The app reads selected metadata locally. Database handles never outlive a poll.
 struct ReadOnlyQuery {
     static func rows(_ file: URL, _ sql: String) throws -> [[String]] {
@@ -53,118 +68,43 @@ struct ReadOnlyQuery {
     }
 }
 
-enum Parse {
-    struct Event: Decodable {
-        let timestamp: String
-        let type: String
-        let payload: Payload
-        struct Payload: Decodable {
-            let type: String
-            let turn_id: String?
-            let root_turn_id: String?
-        }
-    }
-
-    static func codex(id: String, data: Data) -> Snapshot? {
-        let decoder = JSONDecoder()
-        for line in data.split(separator: 10).reversed() {
-            let prefix = line.prefix(256)
-            guard prefix.range(of: Data("event_msg".utf8)) != nil,
-                  ["task_complete", "turn_aborted", "task_started", "exec_approval_request",
-                   "apply_patch_approval_request", "request_permissions", "request_user_input",
-                   "exec_command_begin", "patch_apply_begin"].contains(where: {
-                      prefix.range(of: Data($0.utf8)) != nil
-                  }),
-                  let event = try? decoder.decode(Event.self, from: line),
-                  event.type == "event_msg" else { continue }
-            let payload = event.payload
-            if let root = payload.root_turn_id, let turn = payload.turn_id, root != turn { continue }
-            let phase: Snapshot.Phase
-            switch payload.type {
-            case "task_complete": phase = .finished
-            case "turn_aborted": phase = .stopped
-            case "task_started", "exec_command_begin", "patch_apply_begin": phase = .active
-            case "exec_approval_request", "apply_patch_approval_request", "request_permissions": phase = .approval
-            case "request_user_input": phase = .waiting
-            default: continue
-            }
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            guard let date = formatter.date(from: event.timestamp) ?? ISO8601DateFormatter().date(from: event.timestamp)
-            else { continue }
-            return Snapshot(id, payload.turn_id ?? event.timestamp, phase, date, new: true)
-        }
-        return nil
-    }
-
-    static func claude(id: String, object: Object, modified: Date, start: Date) -> Snapshot? {
-        guard object["isArchived"] as? Bool != true else { return nil }
-        let turns = object["completedTurns"] as? Int ?? 0
-        let interrupt = object["interruptedAwaitingPerson"]
-        if interrupt as? Bool == true || interrupt is Object {
-            let detail = interrupt as? Object
-            let isPermission = ["permission_request", "permission_prompt", "PermissionRequest"]
-                .contains(detail?["type"] as? String ?? "")
-            let question = detail?["toolName"] as? String == "AskUserQuestion"
-            return Snapshot(id, String(turns), isPermission && !question ? .approval : .waiting, modified)
-        }
-        guard let edge = (object["lastTurnEdgeAt"] as? NSNumber)?.doubleValue else { return nil }
-        let date = Date(timeIntervalSince1970: edge / 1000)
-        let replied = !(object["lastAssistantUuid"] as? String ?? "").isEmpty
-        let complete = turns > 0 && replied && object["lastTurnCutShort"] as? Bool != true
-        return Snapshot(id, String(turns), complete ? .finished : .stopped, date, new: date >= start)
-    }
-
-    static func deepSeek(id: String, data: Data, date: Date, start: Date) -> Snapshot? {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? Object,
-              let record = object["record"] as? Object, let rows = record["rows"] as? Object,
-              let identity = record["identity"] as? Object else { return nil }
-        func value(_ key: String) -> Object? { (rows[key] as? Object)?["val"] as? Object }
-        guard let boundary = value("turnBoundary"), let turn = boundary["lastTurn"] as? Int else { return nil }
-        let isNew = (identity["createdAt"] as? Double ?? 0) / 1000 >= start.timeIntervalSince1970
-        let approval = value("approvalState")
-        let active = boundary["openTurnStartSeq"] is NSNumber || approval?["turnOpen"] as? Bool == true
-        // turnOpen and policy describe a run, not a pending decision.
-        let requiresApproval = approval?["awaitingApproval"] as? Bool == true ||
-            (approval?["pendingApprovals"] as? [Any])?.isEmpty == false
-        let questions = value("userQuestions")?["questions"] as? Object
-        let waiting = (questions?["active"] as? [Any])?.isEmpty == false
-        let ended = (boundary["lastStepBoundary"] as? Object)?["kind"] as? String == "end"
-        let last = (value("turnOutline")?["turns"] as? [Object])?.last
-        let replied = last?["turn"] as? Int == turn && !(last?["response"] as? String ?? "").isEmpty
-        let phase: Snapshot.Phase
-        if active { phase = requiresApproval ? .approval : (waiting ? .waiting : .active) }
-        else if turn > 0 && ended && replied { phase = .finished }
-        else { phase = .stopped }
-        return Snapshot(id, String(turn), phase, date, new: isNew)
-    }
-
-    static func antigravity(_ row: [String], start: Date) -> Snapshot? {
-        guard row.count == 7, let modified = Double(row[1]), let input = Double(row[2]), input > 0 else { return nil }
-        let phase: Snapshot.Phase
-        if row[5] != "0" { phase = .stopped }
-        else if row[3] == "CASCADE_RUN_STATUS_IDLE" && row[4] == "0" { phase = .finished }
-        else if row[3] == "CASCADE_RUN_STATUS_RUNNING" || row[4] == "1" { phase = .active }
-        else { phase = .stopped }
-        return Snapshot(row[0], row[6], phase, Date(timeIntervalSince1970: modified),
-                        new: input >= start.timeIntervalSince1970)
-    }
-}
-
-/// Confined to the monitor's serial queue. Only counts leave this object.
+/// Confined to the monitor's serial queue. What leaves this object: counts and
+/// the limits a client wrote down, with `keepsUsage` the moments at which
+/// sessions changed and their identifiers, and with `keepsBriefs` the sessions
+/// that wait and what was read about them.
 public final class Monitor {
-    private struct Stamp: Equatable {
-        let date: Date
-        let bytes: Int
-    }
     private let home: URL
     private let start: Date
-    private var stamps = [URL: Stamp]()
+    private var scans = [Source: Scan]()
     private var trackers = [Source: Tracker]()
     private var seen = [Source: Set<String>]()
-    private var sessionKeys = [Source: [String: Set<String>]]()
     private var hooks = [Source: [String: LiveEvent]]()
     private var focused: Source?
+    private var usage = [UsageEvent]()
+    private var quotas = [Source: Quota]()
+    /// While off, turn changes are dropped as soon as they are noticed.
+    public var keepsUsage = false
+    /// What hooks said the pending requests are about, by the digest of the session they belong to.
+    private var asks = [Source: [String: (ask: Ask, at: Date)]]()
+    /// While on, readers take in what each client wrote about its last turn, and
+    /// `survey` names the sessions behind the counts. Switching it on reads every
+    /// session once more, and switching it off forgets what was read.
+    public var keepsBriefs = false {
+        didSet {
+            guard keepsBriefs != oldValue else { return }
+            for source in Source.allCases {
+                if keepsBriefs { scans[source]?.stamps = [:] } else { scans[source]?.briefs = [:] }
+            }
+            if !keepsBriefs { asks = [:] }
+        }
+    }
+    /// While on, a result its client calls finished, with nothing wanted, is
+    /// taken off the unread count as soon as that is known.
+    public var settlesDone = false
+    /// How long a client that decides about requests itself may take over one
+    /// before it counts as the user's after all. Codex mostly decides within
+    /// seconds and rarely needs more than half a minute.
+    static let ownReview: TimeInterval = 40
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser, start: Date = Date()) {
         self.home = home
@@ -183,19 +123,43 @@ public final class Monitor {
     }
 
     public func record(_ event: HookEvent, at date: Date = Date()) {
-        guard event.session.utf8.count == 44, event.source == .codex || event.source == .claude else { return }
+        guard event.session.utf8.count == 44, event.source.adapter.hooks != nil else { return }
         if let previous = hooks[event.source]?[event.session],
            previous.date > date || !previous.accepts(event) { return }
         hooks[event.source, default: [:]][event.session] = LiveEvent(event: event, date: date)
     }
 
-    public func resetLiveEvents(_ source: Source) { hooks[source] = nil }
+    public func resetLiveEvents(_ source: Source) {
+        hooks[source] = nil
+        asks[source] = nil
+    }
+
+    /// What a pending request is about, as the client's hook put it. `session`
+    /// is the digest a hook event carries. Kept until the session moves on.
+    public func record(_ ask: Ask, source: Source, session: String, at date: Date = Date()) {
+        guard keepsBriefs, session.utf8.count == 44, source.adapter.hooks != nil else { return }
+        asks[source, default: [:]][session] = (ask, date)
+        if asks[source]?.count ?? 0 > 64, let oldest = asks[source]?.min(by: { $0.value.at < $1.value.at }) {
+            asks[source]?[oldest.key] = nil
+        }
+    }
+
+    /// Takes the given results off the unread count, as if they had been seen.
+    public func settle(_ source: Source, _ sessions: [String]) {
+        trackers[source]?.settle(sessions)
+    }
+
+    /// Turn changes noticed since the last call.
+    public func takeUsage() -> [UsageEvent] {
+        defer { usage = [] }
+        return usage
+    }
 
     private func mappedEvents(_ source: Source, now: Date) -> [String: LiveEvent] {
         guard var pending = hooks[source], !pending.isEmpty else { return [:] }
         var result = [String: LiveEvent]()
         var matched = Set<String>()
-        for (id, keys) in sessionKeys[source] ?? [:] {
+        for (id, keys) in scans[source]?.keys ?? [:] {
             for key in keys {
                 guard let event = pending[key], now.timeIntervalSince(event.date) < 12 * 3600 else { continue }
                 matched.insert(key)
@@ -205,21 +169,46 @@ public final class Monitor {
         // Ignore CLI sessions. Allow time for the desktop index to catch up.
         pending = pending.filter { matched.contains($0.key) || now.timeIntervalSince($0.value.date) < 30 }
         hooks[source] = pending
+        for (id, event) in result { result[id] = weigh(event, scans[source], id, now: now) }
         return result
     }
 
-    public func poll(_ source: Source) -> Report {
+    /// A hook reports every request for leave, also one its client goes on to
+    /// decide about itself, and no hook reports the decision. Where the client's
+    /// files tell, a request counts only while it may be waiting for the user.
+    private func weigh(_ event: LiveEvent, _ scan: Scan?, _ id: String, now: Date) -> LiveEvent {
+        guard event.state == .approval else { return event }
+        if let decided = scan?.decided[id], decided > event.date {
+            return LiveEvent(event: event.event, date: decided, goesOn: true)
+        }
+        let own = scan?.selfReviewed[id] == true && now.timeIntervalSince(event.date) < Self.ownReview
+        return own ? LiveEvent(event: event.event, date: event.date, goesOn: true) : event
+    }
+
+    /// The sessions whose hooks last reported a request for leave, and since when.
+    private func requests(_ source: Source, _ keys: [String: Set<String>]) -> [String: Date] {
+        guard let heard = hooks[source], !heard.isEmpty else { return [:] }
+        return keys.compactMapValues { keys in
+            keys.compactMap { heard[$0] }.max { $0.date < $1.date }.flatMap { $0.state == .approval ? $0.date : nil }
+        }
+    }
+
+    /// One look at a client: the counts, and with `keepsBriefs` the sessions behind them.
+    public struct Survey: Sendable {
+        public var report = Report()
+        public var pending = [Pending]()
+        /// Results that were taken off the count in this look because their client called them finished.
+        public var settled = [Pending]()
+    }
+
+    public func poll(_ source: Source) -> Report { survey(source).report }
+
+    public func survey(_ source: Source, now: Date = Date()) -> Survey {
         var available = false
         do {
-            let observations: [Snapshot]
-            switch source {
-            case .codex: observations = try codex()
-            case .deepSeek: observations = try jsonFiles(claude: false)
-            case .claude: observations = try jsonFiles(claude: true)
-            case .antigravity: observations = try antigravity()
-            }
+            let observations = try read(source)
             seen[source, default: []].formUnion(observations.map(\.id))
-            trackers[source, default: Tracker(start: start)].update(observations, completeList: source == .antigravity)
+            trackers[source, default: Tracker(start: start)].update(observations)
             available = true
         } catch {
             // An atomic replacement or busy db must never generate a new event or clear unread items.
@@ -227,117 +216,82 @@ public final class Monitor {
             print("Read error", source.label, (error as NSError).code)
             #endif
         }
-        let now = Date()
         let events = mappedEvents(source, now: now)
+        // Muting the app in front hides its counts. Its history is kept all the same.
+        let changes = trackers[source]?.changes(events, now: now) ?? []
+        if keepsUsage {
+            usage += changes.map { UsageEvent($0.kind, at: $0.at, app: source.rawValue, session: $0.session) }
+        }
         // Read sessions and hooks even while muted. On focus loss setFocus
         // consumes the viewed results and leaves unresolved requests intact.
-        var report = Report()
-        if source != focused, let tracker = trackers[source] {
-            report = tracker.activity(events, now: now)
-        }
-        report.available = available
-        report.sessions = seen[source]?.count ?? 0
-        return report
-    }
-
-    private func change(_ file: URL, limit: Int = .max) -> Stamp? {
-        guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey,
-                                                               .isRegularFileKey, .isSymbolicLinkKey]),
-              values.isRegularFile == true, values.isSymbolicLink != true,
-              let date = values.contentModificationDate, let size = values.fileSize,
-              size > 0 && size <= limit else { return nil }
-        let stamp = Stamp(date: date, bytes: size)
-        return stamps[file] == stamp ? nil : stamp
-    }
-
-    private func codex() throws -> [Snapshot] {
-        let directory = home.appendingPathComponent(".codex")
-        let root = directory.appendingPathComponent("sessions").resolvingSymlinksInPath().path + "/"
-        let rows = try ReadOnlyQuery.rows(directory.appendingPathComponent("state_5.sqlite"), """
-            SELECT id, rollout_path FROM threads WHERE archived = 0 AND source = 'vscode'
-            AND originator IN ('Codex Desktop', 'codex_work_desktop')
-            AND thread_source = 'user' AND updated_at >= \(Int(start.timeIntervalSince1970) - 86400)
-            """)
-        var current = Set<String>()
-        let changes: [Snapshot] = rows.compactMap { row in
-            let url = URL(fileURLWithPath: row[1])
-            guard url.pathExtension == "jsonl", url.resolvingSymlinksInPath().path.hasPrefix(root),
-                  FileManager.default.fileExists(atPath: url.path) else { return nil }
-            current.insert(row[0])
-            if sessionKeys[.codex]?[row[0]] == nil {
-                sessionKeys[.codex, default: [:]][row[0]] = [HookEvent.fingerprint(row[0])]
-            }
-            guard let stamp = change(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-            defer { try? handle.close() }
-            let offset = max(0, stamp.bytes - 512 * 1024)
-            guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
-                  let data = try? handle.read(upToCount: stamp.bytes - offset) else { return nil }
-            stamps[url] = stamp
-            return Parse.codex(id: row[0], data: data)
-        }
-        retain(.codex, ids: current)
-        return changes
-    }
-
-    private func retain(_ source: Source, ids: Set<String>) {
-        trackers[source]?.retainSessions(ids)
-        sessionKeys[source] = sessionKeys[source]?.filter { ids.contains($0.key) }
-    }
-
-    private func jsonFiles(claude: Bool) throws -> [Snapshot] {
-        let path = claude ? "Library/Application Support/Claude/claude-code-sessions"
-                          : ".dsh/storages/session_projcache/sessions"
-        var folders = [home.appendingPathComponent(path)]
-        let fm = FileManager.default
-        if claude {
-            for _ in 0..<2 {
-                folders = try folders.flatMap { folder in
-                    try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                                               options: .skipsHiddenFiles).filter {
-                        guard let v = try? $0.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
-                        return v.isDirectory == true && v.isSymbolicLink == false
-                    }
+        var survey = Survey()
+        if source != focused, trackers[source] != nil {
+            if keepsBriefs {
+                var items = named(source, events, now: now)
+                if settlesDone {
+                    survey.settled = items.filter { $0.weight == .done }
+                    trackers[source]?.settle(survey.settled.map(\.session))
+                    items.removeAll { $0.weight == .done }
                 }
+                survey.pending = items
             }
+            survey.report = trackers[source]?.activity(events, now: now) ?? Report()
         }
-        var current = Set<String>()
-        let changes = try folders.flatMap { directory -> [Snapshot] in
-            let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-                                                   options: .skipsHiddenFiles)
-            return files.compactMap { file in
-                guard file.pathExtension == "json", !claude || file.lastPathComponent.hasPrefix("local_") else { return nil }
-                let id = file.lastPathComponent
-                current.insert(id)
-                guard let stamp = change(file, limit: 12 * 1024 * 1024),
-                      let data = try? Data(contentsOf: file) else { return nil }
-                if claude {
-                    guard let object = try? JSONSerialization.jsonObject(with: data) as? Object else { return nil }
-                    stamps[file] = stamp
-                    if object["isArchived"] as? Bool == true {
-                        sessionKeys[.claude]?[id] = nil
-                        return Snapshot(id, "", .stopped, stamp.date)
-                    }
-                    let keys = ["cliSessionId", "sessionId"].compactMap { object[$0] as? String }
-                    sessionKeys[.claude, default: [:]][id] = Set(keys.filter { !$0.isEmpty }.map(HookEvent.fingerprint))
-                    return Parse.claude(id: id, object: object, modified: stamp.date, start: start)
-                        ?? Snapshot(id, "", .stopped, .distantPast)
-                }
-                let item = Parse.deepSeek(id: id, data: data, date: stamp.date, start: start)
-                if item != nil || (try? JSONSerialization.jsonObject(with: data)) != nil { stamps[file] = stamp }
-                return item
-            }
-        }
-        retain(claude ? .claude : .deepSeek, ids: current)
-        return changes
+        survey.report.available = available
+        survey.report.sessions = seen[source]?.count ?? 0
+        return survey
     }
 
-    private func antigravity() throws -> [Snapshot] {
-        try ReadOnlyQuery.rows(home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db"), """
-            SELECT conversation_id, strftime('%s',last_modified_time) || substr(strftime('%f',last_modified_time),3),
-            strftime('%s',last_user_input_time) || substr(strftime('%f',last_user_input_time),3),
-            status, not_fully_idle, killed, last_user_input_time
-            FROM conversation_summaries WHERE nesting_depth = 0 AND COALESCE(parent_conversation_id,'') = ''
-            AND COALESCE(source,'') != 'CORTEX_TRAJECTORY_SOURCE_CLI' AND last_user_input_step_index >= 0
-            """).compactMap { Parse.antigravity($0, start: start) }
+    /// The sessions that wait for the user, with what is known about each.
+    private func named(_ source: Source, _ events: [String: LiveEvent], now: Date) -> [Pending] {
+        let scan = scans[source]
+        var waiting = Set<String>()
+        let items = (trackers[source]?.pending(events) ?? []).map { found -> Pending in
+            var item = Pending(source, session: found.id, found.kind, since: found.since)
+            // Only a result is told in the client's words. A request keeps the session's name.
+            let brief = scan?.briefs[found.id]
+            item.brief = found.kind == .result ? brief : brief.map { Brief(title: $0.title, folder: $0.folder) }
+            if found.kind == .approval {
+                let keys = scan?.keys[found.id] ?? []
+                waiting.formUnion(keys)
+                item.ask = keys.compactMap { asks[source]?[$0] }.max { $0.at < $1.at }?.ask
+            }
+            return item
+        }
+        // A request is forgotten once its session no longer waits for leave. One
+        // that just came in may belong to a session the client has not listed yet,
+        // or turn out to be the user's only when the client has not decided itself.
+        if let kept = asks[source]?.filter({ waiting.contains($0.key) || now.timeIntervalSince($0.value.at) < Self.ownReview + 5 }) {
+            asks[source] = kept.isEmpty ? nil : kept
+        }
+        return items
+    }
+
+    /// What the client last wrote down about its limits, or nil when it keeps
+    /// no such record on this Mac. A file that cannot be read changes nothing.
+    public func quota(_ source: Source) -> Quota? {
+        var scan = scans[source] ?? Scan(home: home, start: start)
+        defer { scans[source] = scan }
+        if let found = try? source.adapter.quota(&scan), found.asOf >= quotas[source]?.asOf ?? .distantPast {
+            quotas[source] = found
+        }
+        return quotas[source]
+    }
+
+    private func read(_ source: Source) throws -> [Snapshot] {
+        var scan = scans[source] ?? Scan(home: home, start: start)
+        defer { scans[source] = scan }
+        scan.listed = nil
+        scan.reads = keepsBriefs
+        scan.requests = requests(source, scan.keys)
+        let found = try source.adapter.sessions(&scan)
+        if let listed = scan.listed {
+            trackers[source]?.retainSessions(listed)
+            scan.keys = scan.keys.filter { listed.contains($0.key) }
+            scan.briefs = scan.briefs.filter { listed.contains($0.key) }
+            scan.decided = scan.decided.filter { listed.contains($0.key) }
+            scan.selfReviewed = scan.selfReviewed.filter { listed.contains($0.key) }
+        }
+        return found
     }
 }

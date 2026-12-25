@@ -13,5 +13,5 @@
 <key>LSMultipleInstancesProhibited</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
-<key>NSAccessibilityUsageDescription</key><string>排列和还原受管窗口，并通过按钮标签识别待授权、待回答和运行状态。</string>
+<key>NSAccessibilityUsageDescription</key><string>恢复最小化的窗口、切到你选中的窗口，并通过按钮标签识别待授权、待回答和运行状态。</string>
 </dict></plist>

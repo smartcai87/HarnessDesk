@@ -10,18 +10,10 @@ public struct HookConfiguration {
     public let file: URL
 
     public init(source: Source, home: URL, executable: URL) throws {
-        let common = ["PermissionRequest", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"]
-        switch source {
-        case .codex:
-            client = "codex"
-            file = home.appendingPathComponent(".codex/hooks.json")
-            events = common + ["Interrupt"]
-        case .claude:
-            client = "claude"
-            file = home.appendingPathComponent(".claude/settings.json")
-            events = common + ["PostToolUseFailure", "PermissionDenied", "StopFailure", "Notification"]
-        default: throw Problem.unsupported
-        }
+        guard let spec = source.adapter.hooks else { throw Problem.unsupported }
+        client = spec.client
+        file = home.appendingPathComponent(spec.path)
+        events = spec.events
         let path = executable.path.replacingOccurrences(of: "'", with: "'\\''")
         command = "'\(path)' --harness-desk-event \(client) || true"
     }

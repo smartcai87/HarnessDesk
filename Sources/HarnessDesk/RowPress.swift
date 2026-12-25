@@ -134,6 +134,5 @@ final class RowPressView: NSView {
             withAnimation(.easeOut(duration: 0.16)) { desk?.finishDrag(id: id, commit: commit) }
         }
         if tap { click?() }
-        else if window?.isKeyWindow == true { desk?.layoutSoon(raise: true) }
     }
 }

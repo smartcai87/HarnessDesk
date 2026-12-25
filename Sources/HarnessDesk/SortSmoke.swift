@@ -2,21 +2,23 @@
 import AppKit
 import HarnessCore
 
-/// Post local mouse events to the debug window only. No real app is activated or hidden.
+/// Post local mouse events to the debug window only. No real app is activated.
 @MainActor
-func runSortSmoke(_ window: NSWindow) async {
-    let suite = "dev.smart.HarnessDesk.sort-test." + UUID().uuidString
-    let defaults = UserDefaults(suiteName: suite)!
+func runSortSmoke() async {
+    let defaults = ScratchDefaults()
     let model = Desk(preferences: defaults)
-    // Deliberately leave host nil so even an accidental activation has no effect.
+    // The model is deliberately not live, so even an accidental click switches nothing.
     let original = model.clients.map(\.id)
     guard original.count >= 4 else { print("SKIP: needs four installed test apps"); NSApp.terminate(nil); return }
     var report = Report()
     report.count = 2
     model.reports[.codex] = report
-    model.selected = original[1]
-    let view = ClickThroughHosting(rootView: DeskView(desk: model))
+    let view = ClickThroughHosting(rootView: ListView(desk: model))
+    let window = NSWindow(contentRect:CGRect(x:120,y:160,width:BallPlacement.listWidth,height:420),
+                          styleMask:[.titled],backing:.buffered,defer:false)
+    window.title = "Sort check"
     window.contentView = view
+    window.orderFrontRegardless()
     func pause(_ duration: Double) async { try? await Task.sleep(nanoseconds: UInt64(duration * 1e9)) }
     func find(_ parent: NSView, _ id: String) -> RowPressView? {
         if let row = parent as? RowPressView, row.id == id { return row }
@@ -57,7 +59,7 @@ func runSortSmoke(_ window: NSWindow) async {
     var expected = original
     expected.insert(expected.removeFirst(), at:3)
     check(!model.trackingRow && model.drag == nil && model.clients.map(\.id) == expected, "drop")
-    check(model.selected == original[1] && model.reports[.codex]?.count == 2, "selection and unread retained")
+    check(model.reports[.codex]?.count == 2, "unread retained")
     check(Desk(preferences: defaults).clients.map(\.id) == expected, "order restored from preferences")
     let bottom = center(original[0]), top = center(expected[0])
     mouse(.leftMouseDown, at: bottom)
@@ -108,7 +110,6 @@ func runSortSmoke(_ window: NSWindow) async {
         await pause(0.2)
         check(model.drag == nil && model.clients.first?.id == original[0], "drop outside cancels")
     } else { check(false, "scroll view found") }
-    defaults.removePersistentDomain(forName: suite)
     print(failures == 0 ? "PASS" : "FAILURES: \(failures)")
     if failures > 0 { exit(1) }
     NSApp.terminate(nil)

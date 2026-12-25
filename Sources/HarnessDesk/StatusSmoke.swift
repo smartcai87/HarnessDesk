@@ -3,9 +3,9 @@ import AppKit
 import HarnessCore
 
 /// Exercise the actual hook executable without loading any client settings,
-/// starting session monitoring, or moving a managed window.
+/// starting session monitoring, or switching to a listed app.
 @MainActor
-func runStatusSmoke(_ window: NSWindow) async {
+func runStatusSmoke() async {
     var received: [HookEvent] = []
     let listener = HookBridge { received.append($0) }
     defer { withExtendedLifetime(listener) {} }
@@ -34,9 +34,7 @@ func runStatusSmoke(_ window: NSWindow) async {
         }
         guard received.count == 2 else { exit(1) }
         print("PASS: both hook senders and local message port, no hook response")
-        let suite = "dev.smart.HarnessDesk.status-check." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = ScratchDefaults()
         let model = Desk(preferences: defaults)
         model.access = true
         model.running = Set(model.clients.map(\.id))
@@ -55,27 +53,21 @@ func runStatusSmoke(_ window: NSWindow) async {
             NSApp.terminate(nil)
             return
         }
-        let view = ClickThroughHosting(rootView: DeskView(desk: model))
-        window.contentView = view
-        window.setContentSize(NSSize(width: 1060, height: 650))
-        view.layoutSubtreeIfNeeded()
-        try await Task.sleep(nanoseconds: 200_000_000)
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:Int(view.bounds.width),
-            pixelsHigh:Int(view.bounds.height),bitsPerSample:8,samplesPerPixel:4,hasAlpha:true,
-            isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
-        view.cacheDisplay(in:view.bounds,to:bitmap)
-        try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath: ".build/status-preview.png"))
+        guard let list = await renderPreview(ListView(desk: model)),
+              let ball = await renderPreview(BallView(desk: model, handle: BallHandle(click: {}, lift: {}, drop: {}, menu: { nil })).padding(8))
+        else { exit(1) }
+        try list.write(to:URL(fileURLWithPath: ".build/status-preview.png"))
+        try ball.write(to:URL(fileURLWithPath: ".build/ball-preview.png"))
         guard model.summary.activity == .approval, model.total == 3 else { exit(1) }
         model.read()
         guard model.total == 0, model.summary.activity == .approval, model.summary.waiting == 1 else { exit(1) }
         print("PASS: clearing unread retained both pending requests")
-        model.selected = Source.claude.rawValue
         model.reports[.codex] = approval
         model.reports[.claude] = result
         var badge = Report()
         model.onBadge = { badge = $0 }
         guard model.updateFocus(Source.codex.rawValue), model.reports[.codex] == nil,
-              model.focusedID == Source.codex.rawValue, model.selected == Source.claude.rawValue,
+              model.focusedID == Source.codex.rawValue,
               badge.activity == .question, badge.count == 1, badge == model.summary,
               !model.updateFocus(Source.codex.rawValue),
               model.updateFocus("com.apple.finder"), model.focusedID == nil,
@@ -83,7 +75,7 @@ func runStatusSmoke(_ window: NSWindow) async {
             print("FAIL: foreground app isolation")
             exit(1)
         }
-        print("PASS: actual focus overrides selection, leaving background badges intact")
+        print("PASS: the app in front is muted, leaving background badges intact")
         NSApp.terminate(nil)
     } catch {
         print("FAIL: status check", error)
