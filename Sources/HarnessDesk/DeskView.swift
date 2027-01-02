@@ -118,7 +118,8 @@ private struct DispatchRow: View {
     private var toBrain: Bool { desk.aimsAtBrain }
     private var busy: Bool { desk.thinking != nil || desk.engineState == .checking }
     private var ready: Bool { toBrain ? Brain.message(desk.task) != nil && !busy : Handoff.task(desk.task) != nil }
-    private var fills: Bool { Handoff(desk.task, link: desk.draftLink(target)) != .paste }
+    /// Whether the app's own link takes the task, which goes over without the blank space around it.
+    private func fills(_ client: Client) -> Bool { Handoff(Handoff.task(desk.task) ?? "", link: desk.draftLink(client)) != .paste }
     private var choice: Binding<String> {
         Binding(get: { toBrain ? Desk.brainTarget : target.id }, set: { id in
             if id == Desk.brainTarget { desk.aimAtBrain() } else { desk.clients.first { $0.id == id }.map(desk.aim(at:)) }
@@ -138,7 +139,7 @@ private struct DispatchRow: View {
                     Picker("交给", selection: choice) {
                         if desk.brain { Text("大脑 · 由它挑应用").tag(Desk.brainTarget) }
                         ForEach(desk.clients) { client in
-                            Text(client.label + (desk.draftLink(client) != nil ? " · 填入新会话" : " · 复制后粘贴")
+                            Text(client.label + (fills(client) ? " · 填入新会话" : " · 复制后粘贴")
                                  + (desk.quotaBrief(client).map { " · " + $0.text } ?? "")).tag(client.id)
                         }
                     }.pickerStyle(.inline).labelsHidden()
@@ -167,9 +168,9 @@ private struct DispatchRow: View {
                             .foregroundStyle(ready ? blue : Color.secondary.opacity(0.45))
                     }
                     .buttonStyle(.plain).disabled(!ready)
-                    .help(toBrain ? "发给大脑，由它挑一个应用" : fills ? "在 \(target.label) 新建会话并填入任务，由你发送"
+                    .help(toBrain ? "发给大脑，由它挑一个应用" : fills(target) ? "在 \(target.label) 新建会话并填入任务，由你发送"
                           : "复制任务并切到 \(target.label)，由你粘贴后发送")
-                    .accessibilityLabel(toBrain ? "发给大脑" : fills ? "填入新会话" : "复制并切换")
+                    .accessibilityLabel(toBrain ? "发给大脑" : fills(target) ? "填入新会话" : "复制并切换")
                 }
             }
             .padding(.leading,7).padding(.trailing,8).padding(.vertical,7)

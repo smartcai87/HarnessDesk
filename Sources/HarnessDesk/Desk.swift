@@ -334,10 +334,7 @@ final class Desk: ObservableObject {
 
     func refresh() {
         let granted = trusted()
-        if granted != access {
-            access = granted
-            if granted { accessGuide.dismiss() }
-        }
+        if granted != access { access = granted }
         updateRunning(Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)).intersection(appIDs))
         // Old history goes on schedule even while recording is off.
         if Date().timeIntervalSince(expired) > 86400 {
@@ -791,7 +788,11 @@ final class Desk: ObservableObject {
     }
 
     func settings() {
-        if !accessGuide.open() { notice = "请在系统设置的「隐私与安全性」中打开「辅助功能」。" }
+        guard !accessGuide.open(for: clients.map(\.url)) else { return }
+        notice = switch AccessibilityGuide.way {
+        case .drop: "请在系统设置的「隐私与安全性」中打开「辅助功能」。"
+        case .choose: "请打开系统设置的「隐私与安全」→「系统与App保护覆盖」，把 \(AccessibilityGuide.name(Bundle.main.bundleURL)) 加进去。"
+        }
     }
 }
 

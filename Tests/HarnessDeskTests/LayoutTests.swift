@@ -206,6 +206,29 @@ final class LayoutTests: XCTestCase {
         }
     }
 
+    /// The steps for macOS 27.3 with every name there is, also where many apps are listed.
+    func testTheGuideFitsNextToSystemSettings() async throws {
+        var closed = 0
+        for count in [0, 6, 40] {
+            let apps = (0..<count).map { "应用 \($0)" }
+            let guide = GuideSteps(icon: NSWorkspace.shared.icon(for: .applicationBundle), name: "Harness Desk Local", apps: apps) { closed += 1 }
+            let size = NSHostingView(rootView: guide).fittingSize
+            XCTAssertEqual(size.width, 360)
+            XCTAssertLessThan(size.height, 300, "\(count)")
+            let stage = Stage(guide, size: size)
+            await stage.pause()
+            for word in ["把 Harness Desk Local 加进", "「选取App…」→ Harness Desk Local →", "先点它左下角的「+」", "都选「始终」", "再点「完成」", "「覆盖系统保护」"] {
+                XCTAssertTrue(stage.words.contains(word), word)
+            }
+            XCTAssertEqual(stage.words.contains("这些应用"), count > 0)
+            if count == 6 { XCTAssertTrue(stage.words.contains(apps.joined(separator: "、"))) }
+            await stage.click("关闭添加提示")
+            stage.close()
+        }
+        XCTAssertEqual(closed, 3)
+        XCTAssertEqual(AccessibilityGuide.name(URL(fileURLWithPath: "/Applications/Some App.app")), "Some App")
+    }
+
     func testPictures() async throws {
         guard let path = ProcessInfo.processInfo.environment["HARNESS_PREVIEWS"] else { throw XCTSkip("no folder was named") }
         let folder = URL(fileURLWithPath: path)
@@ -231,6 +254,9 @@ final class LayoutTests: XCTestCase {
                 ForEach(all.filter { $0.card.state == .waiting }, id: \.card.id) { OfferView(desk: self.desk, proposal: $0.card) }
             }))
         }
+        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "dev.smart.HarnessDesk")
+        let icon = installed.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .applicationBundle)
+        try await save("guide", GuideSteps(icon: icon, name: "Harness Desk", apps: ["ChatGPT", "Claude", "Antigravity", "DeepSeek Harness"]) {})
         desk.engineState = .ready
         var answer = BrainTurn(mine: false, text: "")
         answer.proposals = [try card("Codex", "Claude Code", why: "把握 82%，其次 Claude Code 14%。Codex 空着，周额度已用 30%。")]

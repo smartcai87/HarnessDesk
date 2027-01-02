@@ -158,6 +158,16 @@ final class Stage {
     /// Where AppKit draws the menus, from the top down. The parts only tell where they take clicks.
     var drawnMenus: [CGFloat] { all(host).filter { $0 is NSPopUpButton }.map { $0.convert($0.bounds, to: nil).midY }.sorted(by: >) }
 
+    /// What can be chosen in the menu of that name. It is filled as if it were about to open, and never does.
+    func choices(_ name: String) -> [String] {
+        let fill = NSSelectorFromString("popUpButtonCell:willShowMenu:")
+        guard let place = part(name)?.place,
+              let button = all(host).compactMap({ $0 as? NSPopUpButton }).first(where: { $0.convert($0.bounds, to: nil).intersects(place) }),
+              let menu = button.menu, let filler = menu.delegate as? NSObject, filler.responds(to: fill) else { return [] }
+        filler.perform(fill, with: button.cell, with: menu)
+        return menu.items.map(\.title).filter { !$0.isEmpty }
+    }
+
     /// What VoiceOver does when it is told to press it.
     @discardableResult
     func choose(_ name: String) async -> Bool {

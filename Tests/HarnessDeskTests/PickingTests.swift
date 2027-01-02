@@ -1162,8 +1162,8 @@ final class PickingTests: XCTestCase {
         // Of a task that has been dealt with there is no more to say, unless Codex asks something or did not get to the end.
         let ends: [(Result<BrainAnswer, BrainFailure>, String?)] = [(.success(BrainAnswer(text: "第二件说的是哪个脚本？")), "大脑：第二件说的是哪个脚本？"),
                                                                     (.success(BrainAnswer(text: "交给了 Codex，它现在空着，等你确认。")), nil),
-                                                                    (.failure(.timedOut), "大脑：等了很久没有回答，已停止。可以再说一次。"),
-                                                                    (.failure(.failed("You've hit your usage limit.")), "大脑：没有得到回答。"),
+                                                                    (.failure(.timedOut), "大脑：等了很久没有回答，已停止。"),
+                                                                    (.failure(.failed("You've hit your usage limit.")), "大脑：没有得到回答。Codex 说：You've hit your usage limit."),
                                                                     (.failure(.stopped), nil)]
         for unasked in [false, true] { for (end, said) in ends { for front in ["the app", "nothing yet", "the list", "the conversation"] {
             let what = "\(unasked) \(end) \(front)"
@@ -1200,12 +1200,36 @@ final class PickingTests: XCTestCase {
             XCTAssertEqual(desk.bubble?.text, note, what)
             desk.bubble = nil
             desk.tendBrain()
-            XCTAssertEqual(desk.bubble?.text.hasPrefix(said ?? "-") ?? false, said != nil, what + (desk.bubble?.text ?? "-"))
-            if said == nil { XCTAssertNil(desk.bubble, what) }
+            XCTAssertEqual(desk.bubble?.text, said, what)
             desk.bubble = nil
             desk.tendBrain()
             XCTAssertNil(desk.bubble, "it is said once, \(what)")
         } } }
+    }
+
+    /// A task with a card goes over from there, now or later. Said once more, it would go over twice.
+    func testATaskWithACardIsNotToBeSaidAgain() async throws {
+        let again = "可以再说一次。"
+        for (fate, state, rest) in [("waits", .waiting, ""), ("was turned down", .dropped, again), ("was not written", .waiting, ""), ("is none", nil, again),
+                                    ("went over", .handed, ""), ("is on its way", .waiting, ""), ("is on its way, unwanted", .dropped, "")]
+            as [(String, Proposal.State?, String)] {
+            judge.reply = { _ in .success(Say.answers(fate == "is none" ? .question : .several, ["Codex": 0.5, "Claude Code": 0.5])) }
+            desk.setDirect(fate == "went over" || fate.hasPrefix("is on its way"))
+            if fate.hasPrefix("is on its way") { slowApps() }
+            talker.work = { turn in
+                if !["was not written", "is none"].contains(fate) { _ = turn.call("desk_dispatch", ["task": fate, "app": "codex"]) }
+                if state == .dropped, let card = self.scene.card { self.desk.drop(card.id) }
+                turn.done(.failure(.timedOut))
+            }
+            await scene.say("几件事")
+            XCTAssertEqual(scene.card?.state, state, fate)
+            XCTAssertEqual(desk.talk.last?.text, "等了很久没有回答，已停止。" + rest, fate)
+            guard !landed.isEmpty else { continue }
+            landed.forEach { $0(NSRunningApplication.current, nil) }
+            // Turned down that late, it goes over all the same.
+            let handed = await eventually { self.scene.card?.state == .handed }
+            XCTAssertTrue(handed, fate)
+        }
     }
 
     /// An app is still being picked for the task. Its card comes up in a moment, and is what the user has to see.

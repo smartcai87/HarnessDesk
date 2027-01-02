@@ -36,7 +36,7 @@ struct Proposal: Identifiable, Equatable {
 
     /// The user is to name the app.
     mutating func ask(_ why: String?) {
-        (state, open, weighed) = (.waiting, true, true)
+        (state, open, weighed) = (.waiting, true, why != nil)
         self.why = why
     }
 
@@ -616,7 +616,7 @@ extension Desk {
             withdraw(run)
             text = "已停止。"
         case .failure(.timedOut):
-            text = "等了很久没有回答，已停止。可以再说一次。"
+            text = "等了很久没有回答，已停止。"
         case .failure(.foreign(let what)):
             // The check it once passed no longer says anything about it.
             withdraw(run)
@@ -631,6 +631,9 @@ extension Desk {
             fail(text, said)
             return
         }
+        let made = talk.first { $0.id == run.turn }?.proposals ?? []
+        // A task with a card goes over from there. Said once more, it would go over twice.
+        if result == .failure(.timedOut), made.allSatisfy({ $0.state == .dropped && !leaving.contains($0.id) }) { text += "可以再说一次。" }
         if let index = talk.firstIndex(where: { $0.id == run.turn }) {
             // Proposals that were made stand, even when the closing words did not arrive.
             let stands = talk[index].proposals.contains { $0.state != .dropped }
@@ -645,7 +648,6 @@ extension Desk {
         }
         giveBack()
         answered = time()
-        let made = talk.first { $0.id == run.turn }?.proposals ?? []
         if let next = made.first(where: isDue) {
             bringUp(next)
         } else if result != .failure(.stopped), !made.contains(where: { $0.state == .choosing }),

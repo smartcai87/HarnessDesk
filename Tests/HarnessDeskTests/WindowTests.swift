@@ -361,15 +361,17 @@ final class WindowTests: XCTestCase {
         }
     }
 
-    /// The link takes no more than a certain length. Whatever is longer is copied.
-    func testTheSendButtonSaysWhatBecomesOfALongTask() async throws {
+    /// The link takes no more than a certain length. Whatever is longer is copied. The blank space around a task does not go over, so it does not count.
+    func testTheButtonAndTheMenuSayWhatBecomesOfALongTask() async throws {
         try list()
-        desk.draftLink = { _ in DraftLink("made-up://new", field: "prompt") }
+        desk.draftLink = { $0.label == "Antigravity" ? nil : DraftLink("made-up://new", field: "prompt") }
         desk.aim(at: try scene.client("Codex"))
-        for (length, name) in [(40, "填入新会话"), (4001, "复制并切换")] {
-            desk.task = String(repeating: "长", count: length)
+        for (length, blank, fills) in [(40, "", true), (4000, "", true), (4001, "", false), (4000, "\n  \n", true), (0, "", true)] {
+            desk.task = blank + String(repeating: "长", count: length) + blank
             await stage.pause()
-            XCTAssertNotNil(stage.part(name))
+            XCTAssertNotNil(stage.part(fills ? "填入新会话" : "复制并切换"), "\(length)")
+            let way = fills ? "填入新会话" : "复制后粘贴"
+            XCTAssertEqual(stage.choices("交给 Codex"), ["大脑 · 由它挑应用", "Codex · " + way, "Claude Code · " + way, "Antigravity · 复制后粘贴"], "\(length)")
         }
     }
 
@@ -484,6 +486,38 @@ final class WindowTests: XCTestCase {
         await stage.click("不用了")
         await stage.pause(0.2)
         XCTAssertTrue(stage.inSight("没有交给 Codex"))
+    }
+
+    /// Nor does one on a card whose app is still being picked. The user need not wait for that.
+    func testWhatTheUserDoesDuringThePickMovesNothing() async throws {
+        scene = try Scene()
+        scene.judge.reply = { $0.input.contains("几件") ? .success(Say.answers(.several, ["Codex": 0.5, "Claude Code": 0.5])) : nil }
+        scene.talker.work = { turn in
+            for n in 1...3 { _ = turn.call("desk_dispatch", ["task": (1...6).map { "第 \(n) 件的第 \($0) 行" }.joined(separator: "\n")]) }
+            turn.done(.success(BrainAnswer(text: "三件。")))
+        }
+        desk.ask("几件事")
+        _ = await eventually { self.desk.thinking == nil && self.desk.talk.last?.proposals.count == 3 }
+        let cards = try XCTUnwrap(desk.talk.last?.proposals)
+        XCTAssertEqual(cards.map(\.state), [.choosing, .choosing, .choosing])
+        try window(CGSize(width: 480, height: 396))
+        await stage.pause(0.2)
+        await stage.scroll(to: 40)
+        await stage.settle()
+        await stage.click("不用了")
+        await stage.pause(0.2)
+        XCTAssertTrue(stage.inSight("没有交出去"))
+        XCTAssertTrue(desk.accept(cards[1].id, as: try scene.client("Codex")))
+        _ = await eventually { self.desk.talk.last?.proposals[1].state == .handed }
+        await stage.pause(0.2)
+        XCTAssertTrue(stage.inSight("没有交出去"))
+        // What the pick makes of the last one is new.
+        scene.judge.reply = { _ in .success(Say.answers(.several, ["Codex": 0.1, "Claude Code": 0.9])) }
+        scene.judge.release()
+        await scene.settle()
+        await stage.pause(0.2)
+        XCTAssertTrue(stage.inSight("交过去"))
+        XCTAssertFalse(stage.inSight("没有交出去"))
     }
 
     /// With a scroll anchor in place of the plain way to the end, the buttons are drawn elsewhere than they take clicks

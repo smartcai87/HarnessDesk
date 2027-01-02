@@ -361,7 +361,7 @@ struct BrainView: View {
             // It opens at its end, and goes there for whatever is new. What becomes of a card moves nothing.
             // A scroll anchor would do this too, but with one the clicks go to other places than those that are seen once the window gets lower.
             .onAppear { reader.scrollTo("end", anchor: .bottom) }
-            .onChange(of: desk.talk.last.map { [$0.id: $0.proposals.map { $0.state == .choosing }] }) { _, _ in reader.scrollTo("end", anchor: .bottom) }
+            .onChange(of: desk.talk.last.map { [$0.id: $0.proposals.map(\.weighed)] }) { _, _ in reader.scrollTo("end", anchor: .bottom) }
             .onChange(of: desk.thinking) { _, _ in reader.scrollTo("end", anchor: .bottom) }
         }
     }

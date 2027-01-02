@@ -34,11 +34,29 @@ This build needs no developer account and has its own bundle ID, preferences and
 4. The line at the top of the list hands a task to an app: pick the app, type the task and press Return. The task lands in a new session there for you to send. See **Hand over a task** below.
 5. Drag the ball to move it. It snaps to the nearer side of the screen and remembers the spot. To put it away for a while, right-click the ball or the menu bar icon and choose **隐藏悬浮球**. Click the menu bar icon or the Dock icon to bring it back.
 6. Hold a row for about 0.3 seconds and drag to reorder. Press Esc to cancel. Use **管理** to add or remove apps.
-7. Accessibility access is optional. Choose **开启辅助功能** at the bottom of the list, drag the icon from the small strip into the list in System Settings, then enable the switch. You can also use the **+** button. With access, Harness Desk detects permission prompts and questions in background apps, brings back a minimized window when an app has nothing else on screen, and offers **选择窗口…** when you right-click a running app.
-
-![The strip used to drag Harness Desk into Accessibility settings](docs/accessibility-guide.png)
+7. Accessibility access is optional. Choose **开启辅助功能** at the bottom of the list and follow the guide that appears with System Settings. The steps changed in macOS 27.3. See **Accessibility access** below. With access, Harness Desk detects permission prompts and questions in background apps, brings back a minimized window when an app has nothing else on screen, and offers **选择窗口…** when you right-click a running app.
 
 The apps keep their own windows and still appear in the Dock and ⌘Tab. An app with several windows returns to the one it used last. Monitoring continues while the list is closed or the ball is hidden. To quit, to open the brain or the butler, or to turn usage history on or off, right-click the ball or the menu bar icon.
+
+### Accessibility access
+
+While access is missing, **开启辅助功能** and **辅助功能设置…** in the right-click menu open the right page of System Settings with a guide next to it. The guide follows that window by its position and size and needs no screen recording permission. It steps aside while another app is in front. It goes away once access works, when you close System Settings or the guide, or after ten minutes.
+
+**macOS 27.3 and later.** Access is granted step by step under **Privacy & Security → System & App Protection Override**. Dropping an icon into the list no longer does it.
+
+![The guide for macOS 27.3](docs/accessibility-guide-27.3.png)
+
+1. Click **+** below the list, choose **Choose App…**, find Harness Desk and click **Add**. A build from source is called Harness Desk Local and lies in `dist/local` of the project folder. If the app is listed already but has no effect, select it and click **−** first.
+2. Click **Choose Apps**. A second window with an empty list opens. Click the **+** at its lower left first, add the apps you use and set each to **Always**. Codex is called ChatGPT there.
+3. Click **Done** after that. With an empty list, macOS takes back the whole entry and you have to start over.
+
+To change the apps later, click the **ⓘ** next to Harness Desk. An app you left out can still be switched to, but Harness Desk cannot read the permission and question buttons in its windows, list its windows under **选择窗口…** or bring back a minimized one.
+
+In step 2 you can also click **Override System Protections**, confirm each item and choose **Allow System & App Protection Override**. That spares you adding apps one by one, but lets Harness Desk control your entire Mac, which is more than it needs.
+
+**Earlier versions.** Drag the icon from the strip into the list above it, then enable the switch. You can also use the **+** button.
+
+![The strip used to drag Harness Desk into Accessibility settings](docs/accessibility-guide.png)
 
 ## Hand over a task
 
