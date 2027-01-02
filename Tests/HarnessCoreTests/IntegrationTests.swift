@@ -37,6 +37,43 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNil(monitor.poll(.claude).activity)
     }
 
+    /// The list keeps quiet about the app in front. Whoever picks an app for a task still has to know that it works.
+    func testTheAppInFrontStillTellsWhatItsSessionsDo() throws {
+        let fm = FileManager.default
+        let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        let dir = home.appendingPathComponent(".dsh/storages/session_projcache/sessions")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let start = Date().addingTimeInterval(-60)
+        let monitor = Monitor(home: home, start: start)
+        func write(_ turn: Int, open: Bool) throws {
+            var boundary: [String: Any] = ["lastTurn": turn, "lastStepBoundary": ["kind": "end"]]
+            if open { boundary["openTurnStartSeq"] = 1 }
+            let rows: [String: Any] = ["turnBoundary": ["val": boundary],
+                                       "turnOutline": ["val": ["turns": [["turn": turn, "response": open ? "" : "ok"]]]]]
+            let record: [String: Any] = ["identity": ["createdAt": start.timeIntervalSince1970 * 1000], "rows": rows]
+            try JSONSerialization.data(withJSONObject: ["record": record]).write(to: dir.appendingPathComponent("one.json"), options: .atomic)
+        }
+        XCTAssertNil(monitor.survey(.deepSeek).work.activity)
+        try write(1, open: true)
+        var survey = monitor.survey(.deepSeek)
+        XCTAssertEqual(survey.report.active, 1)
+        XCTAssertEqual(survey.work, survey.report)
+        monitor.setFocus(.deepSeek)
+        survey = monitor.survey(.deepSeek)
+        XCTAssertNil(survey.report.activity)
+        XCTAssertEqual(survey.work.active, 1)
+        XCTAssertTrue(survey.work.available)
+        // What finishes in front of the user is not unread.
+        try write(1, open: false)
+        survey = monitor.survey(.deepSeek)
+        XCTAssertEqual(survey.work.active, 0)
+        XCTAssertEqual(survey.work.count, 0)
+        // Files that cannot be read say nothing, in front or not.
+        try fm.removeItem(at: dir)
+        XCTAssertFalse(monitor.survey(.deepSeek).work.available)
+    }
+
     func testCodexReadOnlyDatabaseToBadge() throws {
         let fm = FileManager.default
         let home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

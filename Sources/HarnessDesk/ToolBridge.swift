@@ -41,19 +41,29 @@ final class ToolBridge {
 
     deinit { if let port { CFMessagePortInvalidate(port) } }
 
-    /// The word that adds the waiting list to what the server offers.
-    static let reading = "pending"
+    /// The words that add the waiting list to what the server offers, and that
+    /// leave the app out of what a task needs.
+    static let reading = "pending", judging = "judged"
 
     /// The arguments that make this program a tool server for one request.
-    /// `pending` adds the tool that reads the waiting list.
-    func helper(token: String, pending: Bool = false) -> [String] {
-        [Self.argument, name, token] + (pending ? [Self.reading] : [])
+    /// `pending` adds the tool that reads the waiting list, and `judged` says
+    /// that a decision model picks the apps.
+    func helper(token: String, pending: Bool = false, judged: Bool = false) -> [String] {
+        [Self.argument, name, token] + (pending ? [Self.reading] : []) + (judged ? [Self.judging] : [])
+    }
+
+    /// Runs the tool server when that is what this program was started for, and
+    /// returns once it is done. The words are those `helper` made.
+    static func serve(_ words: [String]) {
+        let extras = words.dropFirst(3)
+        guard words.count >= 3, extras.allSatisfy({ [reading, judging].contains($0) }) else { return }
+        serve(port: words[1], token: words[2], pending: extras.contains(reading), judged: extras.contains(judging))
     }
 
     /// The tool server. It runs until the command line closes its input.
-    static func serve(port name: String, token: String, pending: Bool = false) {
+    private static func serve(port name: String, token: String, pending: Bool, judged: Bool) {
         while let line = readLine(strippingNewline: true) {
-            guard let answer = ToolService.answer(Data(line.utf8), pending: pending, call: { tool, arguments in
+            guard let answer = ToolService.answer(Data(line.utf8), pending: pending, judged: judged, call: { tool, arguments in
                 forward(name, token: token, tool: tool, arguments: arguments)
             }) else { continue }
             FileHandle.standardOutput.write(answer + Data([0x0A]))

@@ -14,23 +14,23 @@ final class BrainTests: XCTestCase {
     func testThePromptCarriesTheAppsTheTalkAndTheMessage() {
         let seats = [
             Seat(key: "codex", name: "Codex", state: "空着", quota: "周额度已用 86%，周四 08:00 重置", fills: true),
-            Seat(key: "deepseek", name: "DeepSeek Harness", state: "没有打开", fills: false)
+            Seat(key: "deepseek", name: "DeepSeek Harness", state: "没有打开", duty: "写\n脚本", fills: false)
         ]
         let turns = [Brain.Turn(mine: true, text: "现在谁空着"), Brain.Turn(mine: false, text: "Codex 空着。")]
         let prompt = Brain.prompt(seats: seats, turns: turns, message: "把登录页的校验补上", habits: "  前端交给 Claude Code  ",
                                   now: now, calendar: calendar)
         XCTAssertTrue(prompt.hasPrefix(Brain.role))
-        XCTAssertTrue(prompt.contains("【分工偏好（用户自己写的）】\n前端交给 Claude Code\n"))
+        XCTAssertTrue(prompt.contains("【其他要求（用户自己写的）】\n前端交给 Claude Code\n"))
         XCTAssertTrue(prompt.contains("现在是 2026-12-20 22:45"))
-        XCTAssertTrue(prompt.contains("codex｜Codex｜空着｜额度：周额度已用 86%，周四 08:00 重置｜任务会填进它的新会话"))
-        XCTAssertTrue(prompt.contains("deepseek｜DeepSeek Harness｜没有打开｜额度读不到｜任务会复制到剪贴板，由用户粘贴"))
+        XCTAssertTrue(prompt.contains("codex｜Codex｜空着｜额度：周额度已用 86%，周四 08:00 重置｜任务会填进它的新会话\n"))
+        XCTAssertTrue(prompt.contains("deepseek｜DeepSeek Harness｜没有打开｜额度读不到｜任务会复制到剪贴板，由用户粘贴｜用户给它的分工：写 脚本"))
         XCTAssertTrue(prompt.contains("【之前的对话】\n用户：现在谁空着\n你：Codex 空着。"))
         XCTAssertTrue(prompt.hasSuffix("【用户这次说】\n把登录页的校验补上"))
     }
 
     func testThePromptLeavesOutWhatIsNotThere() {
         let prompt = Brain.prompt(seats: [], turns: [], message: "在吗", habits: " \n", now: now, calendar: calendar)
-        XCTAssertFalse(prompt.contains("【分工偏好"))
+        XCTAssertFalse(prompt.contains("【其他要求"))
         XCTAssertFalse(prompt.contains("【之前的对话】"))
         XCTAssertTrue(prompt.contains("列表里还没有应用。"))
     }
@@ -49,10 +49,28 @@ final class BrainTests: XCTestCase {
         XCTAssertFalse(long.contains(String(repeating: "偏", count: Brain.habitsLimit + 1)))
     }
 
-    func testAMessageIsTrimmedAndBounded() {
+    /// The words may go to an app as they are, so nothing is lost from them. Only what a model is given has a bound.
+    func testAMessageIsTrimmedAndOnlyAModelGetsLessOfIt() {
         XCTAssertNil(Brain.message("  \n\t "))
         XCTAssertEqual(Brain.message("  做这个\n"), "做这个")
-        XCTAssertEqual(Brain.message(String(repeating: "字", count: Brain.messageLimit + 9))?.count, Brain.messageLimit)
+        let long = String(repeating: "头", count: Brain.messageLimit) + String(repeating: "尾", count: 1009)
+        XCTAssertEqual(Brain.message(long), long)
+        let part = Brain.excerpt(long)
+        XCTAssertTrue(part.hasPrefix(String(repeating: "头", count: 3000) + "\n…（太长，中间有 1009 个字没有放进来）…\n尾尾"))
+        XCTAssertEqual(part.filter { $0 == "尾" }.count, 1000)
+        XCTAssertTrue(Brain.prompt(seats: [], turns: [], message: long, now: now, calendar: calendar).hasSuffix("【用户这次说】\n" + part))
+        let whole = String(repeating: "字", count: Brain.messageLimit)
+        XCTAssertEqual(Brain.excerpt(whole), whole)
+        // On screen the gap is explained to the user, who is no model.
+        XCTAssertEqual(Brain.excerpt(long) { "少了 \($0) 个字" }, part.replacingOccurrences(of: "太长，中间有 1009 个字没有放进来", with: "少了 1009 个字"))
+        XCTAssertEqual(Brain.excerpt(whole) { "少了 \($0) 个字" }, whole)
+    }
+
+    /// The user has said that the words are no task, so the model hears it along with them.
+    func testThePromptSaysWhenItIsNoTask() {
+        func prompt(_ noTask: Bool) -> String { Brain.prompt(seats: [], turns: [], message: "谁空着", noTask: noTask, now: now, calendar: calendar) }
+        XCTAssertTrue(prompt(false).hasSuffix("【用户这次说】\n谁空着"))
+        XCTAssertEqual(prompt(true), prompt(false).replacingOccurrences(of: "【用户这次说】", with: "【说明】\n下面这句话刚才被当成了要派的任务，用户说它不是。请直接回答，不要派活。\n\n【用户这次说】"))
     }
 
     func testEveryListedAppGetsAWordOfItsOwn() {
@@ -89,6 +107,25 @@ final class BrainTests: XCTestCase {
         XCTAssertEqual(Seat.state(open: true, inFront: true, watched: true, report: report), "在前台，用户正在用；停下来等用户授权（3 个）")
     }
 
+    func testAnAppWhoseWorkCannotBeSeenIsNotCalledFree() {
+        var report = Report()
+        report.available = true
+        func state(front: Bool = false, rested: TimeInterval? = nil) -> String {
+            Seat.state(open: true, inFront: front, watched: true, showsWork: false, report: report, rested: rested)
+        }
+        XCTAssertEqual(state(), "看不到它是不是在忙")
+        XCTAssertEqual(state(front: true), "在前台，用户正在用；看不到它是不是在忙")
+        // Not having been in front is all that is known of it. It may have worked all the while.
+        XCTAssertEqual(state(rested: 3 * 3600), "看不到它是不是在忙，3 小时没到前台")
+        report.count = 1
+        XCTAssertEqual(state(), "看不到它是不是在忙，有 1 个结果用户还没看")
+        // Its hooks may tell after all.
+        report.active = 1
+        XCTAssertEqual(state(), "正在处理任务（1 个会话），有 1 个结果用户还没看")
+        report.waiting = 1
+        XCTAssertEqual(state(), "停下来等用户回答（1 个）")
+    }
+
     // MARK: What the model may ask for
 
     func testOnlyTheTwoToolsCanBeCalled() {
@@ -121,10 +158,60 @@ final class BrainTests: XCTestCase {
         XCTAssertTrue(refused(["app": "codex", "task": ["做"]]))
         XCTAssertFalse(refused(["app": "codex", "task": String(repeating: "字", count: BrainTools.taskLimit)]))
         XCTAssertTrue(refused(["app": "codex", "task": String(repeating: "字", count: BrainTools.taskLimit + 1)]))
-        guard case .success(.dispatch(_, _, let why)) = BrainTools.call("desk_dispatch", [
+        guard case .success(.dispatch(_, _, let why, _)) = BrainTools.call("desk_dispatch", [
             "app": "codex", "task": "做", "why": String(repeating: "因", count: BrainTools.whyLimit + 40)
         ]) else { return XCTFail("a long reason is cut, not refused") }
         XCTAssertEqual(why?.count, BrainTools.whyLimit)
+    }
+
+    /// With a decision model in charge of the pick, this model only names an app where the user's words leave no choice.
+    func testWithADecisionModelTheAppIsOnlyNamedWhenTheWordsSettleIt() throws {
+        let role = Brain.role(reads: false, judged: true)
+        XCTAssertTrue(role.contains("由哪个应用来做，一般不归你定") && role.contains("app 一般空着") && role.contains("填进 not"))
+        for words in ["给另一个也来一份", "谁空着就给谁"] { XCTAssertTrue(role.contains(words), words) }
+        XCTAssertFalse(role.contains("怎么选应用") || role.contains("优先照着来") || role.contains("决定这件事交给哪个应用"))
+        XCTAssertTrue(Brain.role(reads: false).contains("怎么选应用") && !Brain.role(reads: false).contains("决策模型"))
+        // What it wrote after reading the list stays off the decision model's wire. Then it has to name one, and is told how to choose.
+        let reading = Brain.role(reads: true, judged: true)
+        XCTAssertTrue(reading.contains("那之后的每个任务都要填 app") && reading.contains("优先照着来") && reading.contains("谁的额度更宽裕"))
+        XCTAssertFalse(Brain.role(reads: true).contains("决策模型"))
+        // A task may go over without a click, so none of them is made to say that one waits.
+        for text in [Brain.role(reads: false), role, reading] {
+            XCTAssertTrue(text.contains("照这个工具的回答说"))
+            XCTAssertFalse(text.contains("只能说"))
+        }
+        for reads in [false, true] {
+            XCTAssertTrue(Brain.role(reads: reads, judged: true).contains("desk_usage"))
+            XCTAssertEqual(Brain.role(reads: reads, judged: true).contains("desk_pending"), reads)
+            XCTAssertTrue(Brain.prompt(seats: [], turns: [], message: "做", reads: reads, judged: true, now: now, calendar: calendar)
+                .hasPrefix(Brain.role(reads: reads, judged: true)))
+        }
+
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["task": " 做 "], judged: true), .success(.dispatch(app: nil, task: "做", why: nil)))
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["app": " ", "task": "做"], judged: true), .success(.dispatch(app: nil, task: "做", why: nil)))
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["app": "Codex", "task": "做"], judged: true), .success(.dispatch(app: "codex", task: "做", why: nil)))
+        for bad: Any? in [nil, "做", ["app": "codex"], ["task": " "]] as [Any?] {
+            guard case .failure = BrainTools.call("desk_dispatch", bad, judged: true) else { return XCTFail("taken without a task") }
+        }
+        for reads in [false, true] {
+            let tools = BrainTools.definitions(pending: reads, judged: true)
+            XCTAssertEqual(tools.compactMap { $0["name"] as? String }, BrainTools.definitions(pending: reads).compactMap { $0["name"] as? String })
+            let schema = try XCTUnwrap(tools[0]["inputSchema"] as? [String: Any]), fields = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+            XCTAssertEqual(schema["required"] as? [String], ["task"])
+            XCTAssertEqual(Set(fields.keys), ["task", "app", "not", "why"])
+            XCTAssertEqual((fields["app"]?["description"] as? String)?.contains("读过待处理清单之后每个任务都要填"), reads)
+        }
+        // Whom the user does not want is passed on, unless the app is settled anyway.
+        for not: Any in [[" Codex ", "", 3, "antigravity"] as [Any], ["codex", "antigravity"]] {
+            XCTAssertEqual(BrainTools.call("desk_dispatch", ["task": "做", "not": not], judged: true),
+                           .success(.dispatch(app: nil, task: "做", why: nil, not: ["codex", "antigravity"])))
+        }
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["task": "做", "not": "Codex"], judged: true), .success(.dispatch(app: nil, task: "做", why: nil, not: ["codex"])))
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["task": "做", "app": "codex", "not": ["codex"]], judged: true), .success(.dispatch(app: "codex", task: "做", why: nil)))
+        XCTAssertEqual(BrainTools.call("desk_dispatch", ["task": "做", "app": "codex", "not": ["codex"]]), .success(.dispatch(app: "codex", task: "做", why: nil)))
+        XCTAssertNil(((BrainTools.definitions[0]["inputSchema"] as? [String: Any])?["properties"] as? [String: Any])?["not"])
+        let listed = try XCTUnwrap(ToolService.answer(Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.utf8), judged: true) { _, _ in ("", false) })
+        XCTAssertTrue(String(decoding: listed, as: UTF8.self).contains("用户的话已经定下了给谁时才填"))
     }
 
     // MARK: The tool server

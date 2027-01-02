@@ -498,9 +498,14 @@ func runInboxSmoke() async {
               && turn?.proposals.map(\.state) == [.waiting] && arrived() == nil && handy.handed == nil && running(one) == nil,
               "in an answer that read the list, a task waits for the user's click even with direct hand-over on")
         turn?.proposals.forEach { handy.drop($0.id) }
+        turn = await answer(handy, "dispatch fixtureone 同一段对话里的下一个任务")
+        await pause(1.5)
+        check(turn?.proposals.map(\.state) == [.waiting] && arrived() == nil, "and so does every later one of that conversation")
+        turn?.proposals.forEach { handy.drop($0.id) }
+        handy.forgetTalk()
         turn = await answer(handy, "dispatch fixtureone 没读清单的任务")
         check(await eventually { arrived() == "没读清单的任务" && handy.talk.last?.proposals.map(\.state) == [.handed] },
-              "in an answer that did not, the same setting hands the task over")
+              "in a new conversation, the same setting hands the task over")
         handy.setBrain(false)
     } else {
         fixtures = []

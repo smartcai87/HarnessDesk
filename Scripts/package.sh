@@ -13,6 +13,17 @@ if (( $# == 0 )); then
 elif (( $# == 1 )) && [[ "$1" == --local ]]; then
     name="Harness Desk Local"
     output="$PWD/dist/local"
+    seal=(--sign -)
+    rule="identifier \"$harness_identifier.local\""
+    # macOS ties permissions and Keychain access to the signature, and an ad hoc
+    # one changes with every build. Sign with the maintainer's certificate once a
+    # team is set. Stop if it is missing: an ad hoc build would lose both.
+    if [[ -n "${HARNESS_TEAM_ID:-}" || -s .local/team-id ]]; then
+        harness_load_team
+        identity=$(harness_signing_identity)
+        seal=(--sign "$identity" --timestamp)
+        rule+=" and anchor apple generic and certificate leaf[subject.OU] = \"$harness_team\""
+    fi
 else
     print -u2 "Usage: Scripts/package.sh [--local]"
     exit 2
@@ -41,8 +52,10 @@ if [[ "${1:-}" == --local ]]; then
     plutil -replace CFBundleIdentifier -string "$harness_identifier.local" "$plist"
     plutil -replace CFBundleName -string "$name" "$plist"
     plutil -replace CFBundleDisplayName -string "$name" "$plist"
-    /usr/bin/codesign --force --sign - "$app"
-    /usr/bin/codesign --verify --strict -R="identifier \"$harness_identifier.local\"" "$app"
+    # Without the hardened runtime any program of this account could load its own
+    # code into the app, and read whatever the Keychain gives out to it.
+    /usr/bin/codesign --force "${seal[@]}" --options runtime "$app"
+    /usr/bin/codesign --verify --strict -R="$rule" "$app"
 else
     /usr/bin/codesign --force --sign "$identity" --options runtime --timestamp "$app"
     harness_verify_release "$app" "$installed"

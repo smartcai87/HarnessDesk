@@ -118,7 +118,7 @@ private struct DispatchRow: View {
     private var toBrain: Bool { desk.aimsAtBrain }
     private var busy: Bool { desk.thinking != nil || desk.engineState == .checking }
     private var ready: Bool { toBrain ? Brain.message(desk.task) != nil && !busy : Handoff.task(desk.task) != nil }
-    private var fills: Bool { desk.draftLink(target) != nil }
+    private var fills: Bool { Handoff(desk.task, link: desk.draftLink(target)) != .paste }
     private var choice: Binding<String> {
         Binding(get: { toBrain ? Desk.brainTarget : target.id }, set: { id in
             if id == Desk.brainTarget { desk.aimAtBrain() } else { desk.clients.first { $0.id == id }.map(desk.aim(at:)) }
@@ -155,13 +155,14 @@ private struct DispatchRow: View {
                     .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...4)
                     .focused($typing)
                     .onSubmit { desk.submit() }
+                    .accessibilityLabel(toBrain ? "告诉大脑要做什么…" : "交给 \(target.label)…")
                 if toBrain && desk.thinking != nil {
-                    Button { desk.stopThinking() } label: {
+                    Button { desk.unlessSending(desk.stopThinking) } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 19)).foregroundStyle(Color.secondary)
                     }
                     .buttonStyle(.plain).help("停止这次请求").accessibilityLabel("停止")
                 } else {
-                    Button { desk.submit() } label: {
+                    Button { if toBrain { desk.unlessStopping(desk.submit) } else { desk.submit() } } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 19))
                             .foregroundStyle(ready ? blue : Color.secondary.opacity(0.45))
                     }
@@ -324,6 +325,8 @@ struct ListView: View {
     @ObservedObject var desk: Desk
     private let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
     private var adding: Bool { desk.editing || desk.clients.isEmpty }
+    /// Three apps stay in view on a low display, however much there is above them.
+    private static let fewRows = 3 * SidebarDrag.height + 2 * SidebarDrag.spacing
     private var rowsHeight: CGFloat {
         let rows = CGFloat(desk.clients.count)
         let apps = rows * SidebarDrag.height + max(rows - 1, 0) * SidebarDrag.spacing
@@ -342,31 +345,39 @@ struct ListView: View {
                     .font(.system(size:12))
             }
             .padding(.horizontal,17).frame(height:42)
-            if let target = desk.target { DispatchRow(desk: desk, target: target) }
-            if BrainStrip.shows(desk) { BrainStrip(desk: desk) }
-            if let line = desk.butlerLine() { ButlerStrip(desk: desk, line: line) }
-            if InboxStrip.shows(desk) { InboxStrip(desk: desk) }
-            ScrollView {
-                VStack(spacing: SidebarDrag.spacing) {
-                    ForEach(Array(desk.clients.enumerated()), id: \.element.id) { index, client in
-                        AppRow(desk: desk, client: client, index: index)
-                    }
-                    if adding {
-                        Button { desk.add() } label: {
-                            HStack(spacing:12) {
-                                Image(systemName:"plus").font(.system(size:15,weight:.medium)).frame(width:32)
-                                Text("添加应用")
-                                Spacer()
-                            }.foregroundStyle(.secondary).padding(.horizontal,11).frame(height:42)
+            // These two are asked first how much room they need, the longer text that is being typed before the cards.
+            // Otherwise the cards are cut while the rows below have some to spare.
+            if let target = desk.target { DispatchRow(desk: desk, target: target).layoutPriority(2) }
+            // Whatever the brain says moves all of this.
+            Group {
+                if BrainStrip.shows(desk) { BrainStrip(desk: desk).layoutPriority(1) }
+                if let line = desk.butlerLine() { ButlerStrip(desk: desk, line: line) }
+                if InboxStrip.shows(desk) { InboxStrip(desk: desk) }
+                ScrollView {
+                    VStack(spacing: SidebarDrag.spacing) {
+                        ForEach(Array(desk.clients.enumerated()), id: \.element.id) { index, client in
+                            AppRow(desk: desk, client: client, index: index)
                         }
-                        .buttonStyle(RowStyle())
-                    }
-                }.padding(.horizontal,8)
+                        if adding {
+                            Button { desk.add() } label: {
+                                HStack(spacing:12) {
+                                    Image(systemName:"plus").font(.system(size:15,weight:.medium)).frame(width:32)
+                                    Text("添加应用")
+                                    Spacer()
+                                }.foregroundStyle(.secondary).padding(.horizontal,11).frame(height:42)
+                            }
+                            .buttonStyle(RowStyle())
+                        }
+                    }.padding(.horizontal,8)
+                }
+                .frame(minHeight: min(rowsHeight, Self.fewRows), idealHeight: rowsHeight, maxHeight: rowsHeight)
+                footer
             }
-            .frame(idealHeight: rowsHeight, maxHeight: rowsHeight)
-            footer
+            .settles(after: desk.shown)
         }
         .frame(width: BallPlacement.listWidth)
+        // Where even that does not fit, the bottom is cut off and not the top.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(.thickMaterial, in: shape)
         .overlay(shape.strokeBorder(.primary.opacity(0.12)).allowsHitTesting(false))
         .clipShape(shape)

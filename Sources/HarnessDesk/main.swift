@@ -76,8 +76,13 @@ final class Application: NSObject, NSApplicationDelegate {
         desk.openBrain = { [weak self] in self?.study.show(.brain) }
         desk.openInbox = { [weak self] in self?.study.show(.inbox) }
         desk.studying = { [weak self] in self?.study.conversing == true }
-        // Only the app itself may reach the real command line. Checks bring a stand-in, unless asked for the real one.
-        if !Self.checking { desk.engine = CodexEngine() }
+        // Only the app itself may reach the real command line, the network and the keychain. Checks bring stand-ins,
+        // unless one is asked for the real command line.
+        if !Self.checking {
+            desk.engine = CodexEngine()
+            desk.judge = GoogleJudge()
+            desk.keys = Keychain()
+        }
         desk.live = true
         desk.start()
         ball.present()
@@ -112,12 +117,25 @@ final class Application: NSObject, NSApplicationDelegate {
         ] {
             file.addItem(withTitle:title,action:action,keyEquivalent:key).target = self
         }
-        for menu in [appMenu,file] {
+        for menu in [appMenu,Self.editMenu(),file] {
             let entry = NSMenuItem()
             entry.submenu = menu
             bar.addItem(entry)
         }
         NSApp.mainMenu = bar
+    }
+
+    /// Without these entries no text field here knows ⌘V and its like. They go to whatever is being typed in.
+    static func editMenu() -> NSMenu {
+        let menu = NSMenu(title:"编辑")
+        menu.addItem(withTitle:"撤销",action:Selector(("undo:")),keyEquivalent:"z")
+        menu.addItem(withTitle:"重做",action:Selector(("redo:")),keyEquivalent:"Z")
+        menu.addItem(.separator())
+        menu.addItem(withTitle:"剪切",action:#selector(NSText.cut(_:)),keyEquivalent:"x")
+        menu.addItem(withTitle:"拷贝",action:#selector(NSText.copy(_:)),keyEquivalent:"c")
+        menu.addItem(withTitle:"粘贴",action:#selector(NSText.paste(_:)),keyEquivalent:"v")
+        menu.addItem(withTitle:"全选",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a")
+        return menu
     }
 
     private func installStatusItem() {
@@ -240,10 +258,7 @@ if CommandLine.arguments.dropFirst().first == CodexStandIn.argument {
 
 // The brain's command line starts this program again to serve Harness Desk's tools.
 if CommandLine.arguments.dropFirst().first == ToolBridge.argument {
-    let words = CommandLine.arguments
-    if words.count == 4 || (words.count == 5 && words[4] == ToolBridge.reading) {
-        ToolBridge.serve(port: words[2], token: words[3], pending: words.count == 5)
-    }
+    ToolBridge.serve(Array(CommandLine.arguments.dropFirst()))
     exit(0)
 }
 

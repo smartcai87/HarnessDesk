@@ -25,9 +25,10 @@ protocol BrainTask: AnyObject {
     func stop()
 }
 
-/// What does the brain's thinking. Harness Desk keeps no key and makes no
-/// connection of its own: an engine is a program the user already has and is
-/// signed in to. Another one can stand in by meeting this protocol.
+/// What does the brain's thinking. Harness Desk needs no key and no connection
+/// of its own for it: an engine is a program the user already has and is signed
+/// in to. Another one can stand in by meeting this protocol. The decision model
+/// that may pick the apps is something else, see `Judge`.
 protocol BrainEngine: AnyObject {
     /// For the window, e.g. "Codex 命令行".
     var name: String { get }

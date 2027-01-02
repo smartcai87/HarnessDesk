@@ -25,6 +25,17 @@ struct Client: Identifiable {
         self.name = source?.adapter.title ?? url.deletingPathExtension().lastPathComponent
         self.icon = NSWorkspace.shared.icon(forFile: url.path)
     }
+
+    /// An app that only a check knows. Looking one up at its place makes macOS
+    /// note it down for good, and it would do that for every made-up app of every run.
+    init(id: String, name: String, url: URL, icon: NSImage, source: Source? = nil) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.icon = icon
+        self.source = source
+    }
+
     static var defaults: [Client] {
         ["ChatGPT","Antigravity","DeepSeek Harness","Claude","Orbit","magpie"].compactMap {
             Client(URL(fileURLWithPath: "/Applications/" + $0 + ".app"))
@@ -71,6 +82,9 @@ final class Desk: ObservableObject {
     @Published var editing = false
     @Published var running = Set<String>()
     @Published var reports: [Source: Report] = [:]
+    /// What the sessions of each client were doing at the last look. Unlike
+    /// `reports` it is not blank for the app in front.
+    var works: [Source: Report] = [:]
     @Published var drag: SidebarDrag?
     /// Whether usage history is being kept. Off until the user switches it on.
     @Published private(set) var recording = false
@@ -107,18 +121,28 @@ final class Desk: ObservableObject {
     /// The conversation with the brain, in memory only.
     @Published var talk: [BrainTurn] = []
     /// When the request under way began.
-    @Published var thinking: Date?
+    @Published var thinking: Date? { didSet { if oldValue != nil, thinking == nil { idleSince = Date() } } }
     /// What that request is doing, in a few words.
     @Published var progress: String?
     /// The brain's turn the list shows under the task line.
     @Published var showing: UUID?
-    /// The proposal that waits beside the ball while the list is closed.
-    @Published var offer: Proposal?
+    /// The proposal that waits beside the ball while the list is closed. Whichever is there is not in line for it any more.
+    @Published var offer: Proposal? { didSet { turnedAway.removeAll { $0 == offer?.id } } }
     /// Hand a task over as soon as the brain has picked, without a click in between.
     @Published var direct = false
-    /// How the user wants work divided, in their own words. It goes along with every request.
+    /// What else the user asks for when work is divided, in their own words. It goes along with every request.
     @Published var habits = ""
     @Published var spent = BrainSpend()
+    // The decision model that picks the app. Until the user switches it on and
+    // brings a key, Harness Desk opens no connection of its own.
+    @Published var judges = false
+    /// A key was put into the Keychain and, as far as is known, is still there.
+    @Published var keyed = false
+    /// What the user wrote each app is for, by bundle identifier.
+    @Published var duties = [String: String]()
+    @Published var judgeSpend = JudgeSpend()
+    /// For as long as the key is being put away or taken out, that is what is said, whatever is switched meanwhile.
+    @Published var trial: Trial? { didSet { if rekeying, trial == nil { trial = .running } } }
     // The waiting list. Until the user switches it on, nothing a session said is
     // read, and a hook passes on nothing but a session's state.
     @Published var inbox = false
@@ -147,6 +171,35 @@ final class Desk: ObservableObject {
     var engine: BrainEngine? { didSet { survey() } }
     var brainRun: BrainRun?
     var toolBridge: ToolBridge?
+    /// What asks the decision model, and where its key is. A model made for a
+    /// check has neither, so no check reaches the network or the user's keychain.
+    var judge: Judge?
+    var keys: KeyStore?
+    /// The key, once it was read. In memory only.
+    var key: String?
+    /// Changes when the key does, so that one read before is not taken for the new one.
+    var keyRound = 0
+    /// The look into the Keychain that is under way.
+    var unlocking: Unlocking?
+    /// The key is being put away or taken out, so for now there is none to use.
+    var rekeying = false
+    /// The question about what the user just said, and the one that tries the key.
+    var weighing: Weighing?, trying: Weighing?
+    /// Tasks in the conversation that wait for a pick, and the question about the first of them.
+    var undecided = [UUID](), deciding: Weighing?
+    /// The brain has read the waiting list in this conversation. What its model writes may repeat words from there.
+    var heard = false
+    /// How many tasks were handed over so far, or copied once more. By this a
+    /// pick that took long can tell that it comes too late to go unasked.
+    private(set) var handovers = 0
+    /// Tasks on their way to an app that is not there yet. Their cards are not put beside the ball meanwhile.
+    var leaving = Set<UUID>()
+    /// Cards that found another answer's in their place beside the ball, or had to make room for it, and have their turn yet to come.
+    var turnedAway = [UUID]()
+    /// What the brain said while a note was up beside the ball, or about to be. It is said after that.
+    var unsaid: String?
+    /// When the last request ended, and the send button took the place of the one that stops it.
+    var idleSince = Date.distantPast
     var offered = Date.distantPast
     var answered = Date.distantPast
 
@@ -180,17 +233,27 @@ final class Desk: ObservableObject {
     /// Checks name a port of their own, so that no real client reaches them.
     var hookPort = HookBridge.standardName
     private var version = 0
+    /// The apps that were called to the front and have not answered yet: by `version`, since when.
+    private var calls = [Int: Date]()
     private let accessGuide = AccessibilityGuide()
     private let worker: SignalWorker
     /// Which app is in front. A check answers for itself, so that it does not depend on what the user is doing.
     var frontmost: () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
     /// The process of a listed app that is open. A check answers for itself here too.
     var opened: (Client) -> pid_t? = { $0.running?.processIdentifier }
+    /// Opens an app and hands it a link, if there is one. A check answers for itself, so that nothing comes up.
+    var launch: (URL, URL?, NSWorkspace.OpenConfiguration, @escaping @Sendable (NSRunningApplication?, Error?) -> Void) -> Void = { app, link, request, done in
+        if let link {
+            NSWorkspace.shared.open([link], withApplicationAt: app, configuration: request, completionHandler: done)
+        } else {
+            NSWorkspace.shared.openApplication(at: app, configuration: request, completionHandler: done)
+        }
+    }
     /// Whether this process may read other apps' controls. A check that names the user's apps says no.
     var trusted: () -> Bool = { AXIsProcessTrusted() }
 
-    /// When a hand-over began. Until Launch Services answers, another Return is ignored.
-    private var handing: Date?
+    /// The task on its way to an app that is not there yet.
+    private(set) var errand: (number: Int, task: String, app: Client, since: Date)?
     private var token = 0
     private var polling = false
     private var timer: Timer?
@@ -228,6 +291,9 @@ final class Desk: ObservableObject {
         brain = preferences.bool(forKey: Self.brainKey)
         direct = preferences.bool(forKey: Self.directKey)
         habits = preferences.string(forKey: Self.habitsKey) ?? ""
+        judges = preferences.bool(forKey: Self.judgesKey)
+        keyed = preferences.bool(forKey: Self.keyedKey)
+        duties = preferences.object(forKey: Self.dutiesKey) as? [String: String] ?? [:]
         inbox = preferences.bool(forKey: Self.inboxKey)
         tidies = preferences.bool(forKey: Self.tidiesKey)
         brainReads = preferences.bool(forKey: Self.brainReadsKey)
@@ -409,9 +475,10 @@ final class Desk: ObservableObject {
             let sample: (limits: [Source: Quota], memory: [String: UInt64])? = sampling ? (
                 Dictionary(uniqueKeysWithValues: sources.compactMap { source in reader.monitor.quota(source).map { (source, $0) } }),
                 MemoryProbe.footprints(roots)) : nil
-            var waiting = [Pending](), filed = [Pending]()
+            var waiting = [Pending](), filed = [Pending](), works = [Source: Report]()
             let result = Dictionary(uniqueKeysWithValues: sources.map { source -> (Source, Report) in
                 let survey = reader.monitor.survey(source)
+                works[source] = survey.work
                 filed += survey.settled
                 var report = survey.report
                 if let pid = processes[source] {
@@ -436,6 +503,7 @@ final class Desk: ObservableObject {
                     if self.quotas != sample.limits { self.quotas = sample.limits }
                     if self.memory != sample.memory { self.memory = sample.memory }
                 }
+                self.works = works
                 // These are off the count already, whatever happened to the focus meanwhile.
                 self.file(filed)
                 // Focus can change while local files and accessibility controls are being read.
@@ -520,20 +588,28 @@ final class Desk: ObservableObject {
     /// `done` hears whether the app took it.
     @discardableResult
     func hand(_ text: String, to client: Client, proposed: String? = nil, done: ((Bool) -> Void)? = nil) -> Bool {
-        guard live, handing.map({ Date().timeIntervalSince($0) > 5 }) ?? true else { return false }
+        guard live, appIDs.contains(client.id) else { return false }
+        guard !underWay else {
+            sayWhyNot(text, for: client)
+            return false
+        }
         var link: URL?
         if case .draft(let url) = Handoff(text, link: draftLink(client)) { link = url } else {
             pasteboard.clearContents()
             guard pasteboard.setString(text, forType: .string) else {
-                notice = "任务没能复制到剪贴板，请再试一次。"
+                warn("任务没能复制到剪贴板，请再试一次。")
                 return false
             }
         }
         let name = client.label
-        handing = Date()
+        handovers += 1
+        let number = handovers
+        errand = (number, text, client, time())
         bring(client, link: link) { [weak self] arrived in
             guard let self else { return }
-            self.handing = nil
+            if self.errand?.number == number { self.errand = nil }
+            // What was said of it on its way is not true any more.
+            if self.notice == Self.waitsForAnother || self.notice == Self.goes(to: name) { self.notice = nil }
             done?(arrived)
             guard arrived else { return }
             self.note(.dispatched, client.id, proposed: proposed)
@@ -543,6 +619,26 @@ final class Desk: ObservableObject {
             self.bubble = Note(link == nil ? "任务已复制，在 \(name) 里粘贴后发送" : "已填入 \(name) 的新会话，看一眼再发送")
         }
         return true
+    }
+
+    /// A task is on its way. Launch Services takes one at a time, and is given a few seconds to answer.
+    var underWay: Bool { errand.map { time().timeIntervalSince($0.since) <= 5 } ?? false }
+    /// An app is about to come up, with a task or without, in front of whatever is there. After half a minute nobody counts on it any more.
+    var arriving: Bool { calls.values.contains { time().timeIntervalSince($0) <= 30 } }
+    static let waitsForAnother = "上一个任务还在交过去，稍等再点。"
+    static func goes(to name: String) -> String { "这个任务正在交给 \(name)，来不及改了。" }
+
+    /// Nothing comes of a click while a task is on its way, and this says why.
+    /// The second half of a double click is about that very task and needs no answer.
+    func sayWhyNot(_ text: String, for client: Client) {
+        guard let errand else { return }
+        if errand.task != text { warn(Self.waitsForAnother) }
+        else if errand.app.id != client.id { warn(Self.goes(to: errand.app.label)) }
+    }
+
+    /// Says why nothing came of a click: in the list, or beside the ball while that is closed.
+    func warn(_ text: String) {
+        if expanded { notice = text } else { bubble = Note(text) }
     }
 
     /// The last task is only kept long enough to be copied again.
@@ -556,6 +652,7 @@ final class Desk: ObservableObject {
         guard let handed else { return }
         pasteboard.clearContents()
         guard pasteboard.setString(handed.task, forType: .string) else { return }
+        handovers += 1
         expanded = false
         bubble = Note("已复制上一条任务，可以去粘贴了")
     }
@@ -573,6 +670,7 @@ final class Desk: ObservableObject {
         guard live, appIDs.contains(client.id) else { return }
         version += 1
         let ticket = version
+        calls[ticket] = time()
         editing = false
         notice = nil
         opening = client.id
@@ -588,6 +686,7 @@ final class Desk: ObservableObject {
         let finish: @Sendable (NSRunningApplication?, Error?) -> Void = { [weak self] opened, error in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.calls[ticket] = nil
                 let failed = opened == nil || error != nil
                 handing?(!failed)
                 guard ticket == self.version else { return }
@@ -607,11 +706,7 @@ final class Desk: ObservableObject {
         // About an app that is not there, macOS puts up a window of its own and may
         // answer only once that is closed. Harness Desk says it instead.
         guard FileManager.default.fileExists(atPath: place.path) else { return finish(nil, nil) }
-        if let link {
-            NSWorkspace.shared.open([link], withApplicationAt: place, configuration: request, completionHandler: finish)
-        } else {
-            NSWorkspace.shared.openApplication(at: place, configuration: request, completionHandler: finish)
-        }
+        launch(place, link, request, finish)
     }
 
     /// A minimized window comes back only when the app has nothing else on screen,
@@ -668,8 +763,10 @@ final class Desk: ObservableObject {
         read(client, byHand: false)
         clients.removeAll { $0.id == client.id }
         note(.appRemoved, client.id)
-        // Leaving the list also takes back the leave to quit it.
+        // Leaving the list also takes back the leave to quit it, and what it was said to be for:
+        // that could be neither seen nor changed any more.
         setRetires(client, false)
+        setDuty("", for: client)
         if let source = client.source { resetHooks(source) }
         persist()
     }

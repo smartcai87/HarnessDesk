@@ -15,7 +15,7 @@ harness_load_team() {
     fi
     typeset -gr harness_team="${HARNESS_TEAM_ID:-$pinned}"
     if [[ ! "$harness_team" =~ ^[A-Z0-9]{10}$ ]]; then
-        print -u2 "Set HARNESS_TEAM_ID or save your Apple Team ID in .local/team-id. For local builds use Scripts/package.sh --local."
+        print -u2 "HARNESS_TEAM_ID or .local/team-id must hold your Apple Team ID: 10 capital letters and digits, nothing else. Without a team, Scripts/package.sh --local signs ad hoc."
         return 1
     fi
 }

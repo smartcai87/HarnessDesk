@@ -133,6 +133,6 @@ final class RowPressView: NSView {
             lifted = false
             withAnimation(.easeOut(duration: 0.16)) { desk?.finishDrag(id: id, commit: commit) }
         }
-        if tap { click?() }
+        if tap, !FloatingPanel.again { click?() }
     }
 }

@@ -6,6 +6,9 @@ import HarnessCore
 final class WindowTab: ObservableObject {
     enum Choice: String { case brain, inbox, butler }
     @Published var choice = Choice.brain
+    /// What is being typed to the brain, and whether its settings are open. Here a look at another tab does not lose it.
+    @Published var draft = ""
+    @Published var unfolded = false
 }
 
 /// The one ordinary window: the whole conversation with the brain, the list of
@@ -15,7 +18,7 @@ final class DeskWindow {
     private let desk: Desk
     /// Checks leave nothing in the preferences, the window's place included.
     private let remembers: Bool
-    private let tab = WindowTab()
+    let tab = WindowTab()
     private(set) var window: NSWindow?
     /// The conversation is on screen and has the keyboard.
     var conversing: Bool { window?.isKeyWindow == true && tab.choice == .brain }
@@ -32,9 +35,14 @@ final class DeskWindow {
                                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             made.title = "Harness Desk"
             made.isReleasedWhenClosed = false
-            made.contentView = NSHostingView(rootView: WindowView(desk: desk, tab: tab))
             made.center()
             if remembers { made.setFrameAutosaveName("HarnessDeskButler") }
+            // The conversation opens at its end, so the window has its size before.
+            made.contentView = NSHostingView(rootView: WindowView(desk: desk, tab: tab))
+            // A closed window goes on living, and with it a key half typed in the settings. Folded, they forget it.
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: made, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tab.unfolded = false }
+            }
             window = made
         }
         if choice == .butler { desk.loadWeek() }
@@ -57,7 +65,7 @@ struct WindowView: View {
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize().padding(.top, 10).padding(.bottom, 2)
             switch tab.choice {
-            case .brain: BrainView(desk: desk)
+            case .brain: BrainView(desk: desk, tab: tab)
             case .inbox: InboxView(desk: desk)
             case .butler: ButlerView(desk: desk)
             }

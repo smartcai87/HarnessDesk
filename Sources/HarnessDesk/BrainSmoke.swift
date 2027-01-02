@@ -419,6 +419,8 @@ func runBrainSmoke() async {
           "it was told the two apps by name, state and channel, and what the user said")
     check(!sent.contains("/Users/") && !sent.contains(NSUserName()) && !sent.contains("dev.smart"),
           "no path, user name or identifier went along")
+    // What has just come into the list takes no clicks for as long as a double click may last.
+    await pause(Desk.secondHalf + 0.2)
     check(await press(in: list), "the proposal has a button")
     check(await eventually { arrived("FixtureOne") == task }, "a click hands the task to that app, character for character")
     check(await eventually { running(one)?.isActive == true && front() == one.id } && !NSRunningApplication.current.isActive,
@@ -439,6 +441,8 @@ func runBrainSmoke() async {
         let note = offer.frame, disc = controller.ball.frame.insetBy(dx: BallPlacement.inset, dy: BallPlacement.inset)
         check(screen.visibleFrame.contains(note) && note.maxX <= disc.minX && note.height < 120, "it sits beside the ball")
     }
+    // The same goes for a card that has just come up here.
+    await pause(Desk.secondHalf + 0.2)
     check(await press(in: offer), "the offer has a button")
     check(await eventually { running(two)?.isActive == true && front() == two.id } && board.string(forType: .string) == copied
           && !fm.fileExists(atPath: received("FixtureTwo").path), "a click copies the task for an app without a link and brings it forward")
@@ -633,7 +637,7 @@ func runBrainSmoke() async {
     model.ask("say 记得")
     _ = await settled(model)
     let later = asked().last ?? ""
-    check(later.contains("【分工偏好（用户自己写的）】\n前端交给 FixtureOne") && later.contains("〔提议交给 FixtureOne：直接交的任务〕（已交过去）")
+    check(later.contains("【其他要求（用户自己写的）】\n前端交给 FixtureOne") && later.contains("〔提议交给 FixtureOne：直接交的任务〕（已交过去）")
           && later.contains("〔提议交给 FixtureTwo：第二个任务〕（用户没有采纳）") && later.contains("用户：usage\necho")
           && !later.contains("等了很久"), "the preferences and the earlier turns go along, without the failures")
     check(defaults.string(forKey: Desk.habitsKey) == "前端交给 FixtureOne" || defaults.string(forKey: Desk.habitsKey) == "  前端交给 FixtureOne  ",
@@ -662,7 +666,7 @@ func runBrainSmoke() async {
         _ = await eventually { model.talk.last?.text == "从窗口来的。" }
         check(field != nil && model.talk.last?.text == "从窗口来的。" && model.talk.last?.proposals.first?.task == "窗口里说的任务",
               "what is typed in the window goes to the brain too")
-        await pause(0.4)
+        await pause(Desk.secondHalf + 0.2)
         board.clearContents()
         check(await press(in: window), "the proposal in the window has a button")
         check(await eventually { board.string(forType: .string) == "窗口里说的任务" && model.talk.last?.proposals.first?.state == .handed },
@@ -675,7 +679,9 @@ func runBrainSmoke() async {
             check(gone && model.brain && defaults.bool(forKey: Desk.brainKey), "its switch turns the brain off, which forgets the conversation, and on")
             _ = await eventually { model.engineState == .ready }
         } else { print("SKIP the switch - it is not a control this check can press") }
+        study.tab.unfolded = true
         window.close()
+        check(!study.tab.unfolded, "closing it folds the settings, which forgets a key that is half typed")
     } else { check(false, "the window opens") }
 
     // Switched off while a request runs.

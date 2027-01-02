@@ -196,6 +196,9 @@ public final class Monitor {
     /// One look at a client: the counts, and with `keepsBriefs` the sessions behind them.
     public struct Survey: Sendable {
         public var report = Report()
+        /// What the client's sessions are doing, also while it is in front and
+        /// `report` stays blank. A result that arrives in front of the user is not unread.
+        public var work = Report()
         public var pending = [Pending]()
         /// Results that were taken off the count in this look because their client called them finished.
         public var settled = [Pending]()
@@ -225,6 +228,8 @@ public final class Monitor {
         // Read sessions and hooks even while muted. On focus loss setFocus
         // consumes the viewed results and leaves unresolved requests intact.
         var survey = Survey()
+        survey.work = trackers[source]?.activity(events, now: now) ?? Report()
+        if source == focused { survey.work.count = 0 }
         if source != focused, trackers[source] != nil {
             if keepsBriefs {
                 var items = named(source, events, now: now)
@@ -239,6 +244,8 @@ public final class Monitor {
         }
         survey.report.available = available
         survey.report.sessions = seen[source]?.count ?? 0
+        survey.work.available = available
+        survey.work.sessions = survey.report.sessions
         return survey
     }
 

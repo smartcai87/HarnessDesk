@@ -29,6 +29,22 @@ final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { keyable }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { cancel?() }
+    /// When a click last went through, on any of the panels.
+    private static var clicked: TimeInterval = 0
+    /// Whether the last press was the second half of a double click.
+    private(set) static var again = false
+    /// By the second half of a double click something else may be in that place. In a text it goes on meaning
+    /// what it always does. The ball and the rows can still be held and dragged by it, but take it for no click.
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            Self.again = event.clickCount > 1 && event.timestamp - Self.clicked < Desk.secondHalf
+            if Self.again {
+                let hit = contentView?.hitTest(event.locationInWindow)
+                guard hit is NSText || hit is BallHandleView || hit is RowPressView else { return }
+            } else { Self.clicked = event.timestamp }
+        }
+        super.sendEvent(event)
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { cancel?() } else { super.keyDown(with: event) }
     }
@@ -217,8 +233,7 @@ final class BallController: NSObject, NSWindowDelegate {
             if proposal == nil { offered = nil }
             return
         }
-        let more = desk.waiting.filter { $0.id != proposal.id }.count
-        let line = ClickThroughHosting(rootView: OfferView(desk: desk, proposal: proposal, more: more))
+        let line = ClickThroughHosting(rootView: OfferView(desk: desk, proposal: proposal))
         line.sizingOptions = [.intrinsicContentSize]
         offer.setFrame(BallPlacement.note(beside: placement.frame(in: screen.visibleFrame),
                                           size: line.fittingSize, in: screen.visibleFrame), display: false)
@@ -228,7 +243,7 @@ final class BallController: NSObject, NSWindowDelegate {
         guard offered != proposal.id else { return }
         offered = proposal.id
         NSAccessibility.post(element: offer, notification: .announcementRequested,
-                             userInfo: [.announcement: "大脑建议把任务交给 \(proposal.name)",
+                             userInfo: [.announcement: desk.asks(proposal) ? "大脑问：这件事交给谁？" : "大脑建议把任务交给 \(proposal.name)",
                                         .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
 
@@ -284,7 +299,9 @@ final class BallController: NSObject, NSWindowDelegate {
                 && now - self.rest.since < Self.stay
             if held, !regardless { self.dismiss(after: 1); return }
             self.desk.bubble = nil
-            if !self.warning.isVisible, !self.offer.isVisible { self.warn(self.desk.closing, listOpen: self.desk.expanded) }
+            // What waited for the note to go follows it, and not the card that is to come back.
+            self.desk.tendBrain()
+            if !self.warning.isVisible { self.warn(self.desk.closing, listOpen: self.desk.expanded) }
         }
         fade = work
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
@@ -399,6 +416,6 @@ final class BallHandleView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard grip != nil else { return }
         grip = nil
-        if moved { drop?() } else { click?() }
+        if moved { drop?() } else if !FloatingPanel.again { click?() }
     }
 }
